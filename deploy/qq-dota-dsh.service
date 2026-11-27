@@ -1,0 +1,39 @@
+[Unit]
+Description=QQ Dota DeepSeek Harness Agent
+Documentation=file:///opt/qq-dota-agent/README.md
+After=network-online.target mihomo.service
+Wants=network-online.target
+Requires=mihomo.service
+
+[Service]
+Type=simple
+User=qqdota
+Group=qqdota
+WorkingDirectory=/opt/qq-dota-agent/dsh-workspace
+Environment=HOME=/var/lib/qq-dota-agent
+Environment=DSH_HOME=/opt/qq-dota-dsh/home
+Environment=NODE_ENV=production
+Environment=PATH=/opt/node-v24.22.3-linux-x64/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/qq-dota-dsh.env
+ExecStart=/opt/node-v24.22.3-linux-x64/bin/node /opt/qq-dota-dsh/node_modules/@deepseek-ai/dsh/lib/bin.js --profile qqbot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/qq-dota-dsh/home /opt/qq-dota-agent/dsh-workspace /opt/qq-dota-agent/data /var/lib/qq-dota-agent
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+LimitNOFILE=65536
+MemoryHigh=1200M
+MemoryMax=1500M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

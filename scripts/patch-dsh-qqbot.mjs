@@ -1,0 +1,265 @@
+import { copyFile, readFile, realpath, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+
+const SUPPORTED_VERSION = "0.5.5";
+const SUPPORTED_SDK_VERSION = "1.0.6";
+const CHECK_ONLY = process.argv.includes("--check");
+const packageArgument = readArgument("--package");
+if (!packageArgument) {
+  throw new Error(
+    "usage: node scripts/patch-dsh-qqbot.mjs --package <@tencent-connect/dsh-qqbot> [--check]",
+  );
+}
+
+const packageRoot = await realpath(resolve(packageArgument));
+const packageJson = JSON.parse(
+  await readFile(join(packageRoot, "package.json"), "utf8"),
+);
+if (packageJson.version !== SUPPORTED_VERSION) {
+  throw new Error(
+    `dsh-qqbot ${packageJson.version} is not reviewed; expected ${SUPPORTED_VERSION}`,
+  );
+}
+
+const bootstrapPath = join(packageRoot, "lib/gateway/bootstrap.js");
+const middlewarePath = join(packageRoot, "lib/gateway/middleware-setup.js");
+const sdkRoot = await resolveSdkRoot(packageRoot);
+const sdkPackageJson = JSON.parse(
+  await readFile(join(sdkRoot, "package.json"), "utf8"),
+);
+if (sdkPackageJson.version !== SUPPORTED_SDK_VERSION) {
+  throw new Error(
+    `qqbot-nodejs ${sdkPackageJson.version} is not reviewed; expected ${SUPPORTED_SDK_VERSION}`,
+  );
+}
+const sdkBotPath = join(sdkRoot, "dist/QQBot.js");
+const [bootstrap, middleware, sdkBot] = await Promise.all([
+  readFile(bootstrapPath, "utf8"),
+  readFile(middlewarePath, "utf8"),
+  readFile(sdkBotPath, "utf8"),
+]);
+
+const patched = {
+  bootstrap: patchBootstrap(bootstrap),
+  middleware: patchMiddlewares(middleware),
+  sdkBot: patchSdkBot(sdkBot),
+};
+
+if (CHECK_ONLY) {
+  if (
+    patched.bootstrap !== bootstrap ||
+    patched.middleware !== middleware ||
+    patched.sdkBot !== sdkBot
+  ) {
+    throw new Error("dsh-qqbot circle ingest patch is missing or stale");
+  }
+  console.log("dsh-qqbot circle ingest patch is applied");
+  process.exit(0);
+}
+
+if (
+  patched.bootstrap === bootstrap &&
+  patched.middleware === middleware &&
+  patched.sdkBot === sdkBot
+) {
+  console.log("dsh-qqbot circle ingest patch is already applied");
+  process.exit(0);
+}
+
+await Promise.all([
+  backupOnce(bootstrapPath),
+  backupOnce(middlewarePath),
+  backupOnce(sdkBotPath),
+]);
+await Promise.all([
+  writeFile(bootstrapPath, patched.bootstrap, "utf8"),
+  writeFile(middlewarePath, patched.middleware, "utf8"),
+  writeFile(sdkBotPath, patched.sdkBot, "utf8"),
+]);
+console.log("dsh-qqbot circle ingest patch applied");
+
+function patchBootstrap(source) {
+  const marker = "// [qq-dota-circle-ingest]";
+  let next = source;
+  if (!next.includes(marker)) {
+    const before = "setupMiddlewares(bot, config, manager, logger);";
+    const after =
+      `${marker}\n` +
+      "    setupMiddlewares(bot, config, manager, logger, ctx);";
+    next = replaceOnce(next, before, after, "bootstrap setupMiddlewares call");
+  }
+
+  const rawMarker = "// [qq-dota-circle-ingest-raw]";
+  if (!next.includes(rawMarker)) {
+    const anchor =
+      "    // ── 入站：经过中间件链后的消息交给 dsh agent ──";
+    const rawHook = `
+    ${rawMarker}
+    bot.on('rawEvent', (rawEvent) => {
+        const eventType = rawEvent?.eventType;
+        if (eventType !== 'GROUP_MESSAGE_CREATE' && eventType !== 'GROUP_AT_MESSAGE_CREATE')
+            return;
+        const data = rawEvent?.data;
+        logger.info(JSON.stringify({
+            level: 'info',
+            message: 'qq group gateway event',
+            meta: {
+                eventType,
+                messageId: data?.id,
+                groupOpenid: data?.group_openid,
+                timestamp: data?.timestamp,
+            },
+        }));
+    });
+`;
+    next = replaceOnce(
+      next,
+      anchor,
+      `${rawHook}\n${anchor}`,
+      "bootstrap inbound anchor",
+    );
+  }
+  return next;
+}
+
+function patchMiddlewares(source) {
+  const marker = "// [qq-dota-circle-ingest]";
+  let next = source;
+  if (!next.includes(marker)) {
+    next = replaceOnce(
+      next,
+      "export function setupMiddlewares(bot, config, manager, logger) {",
+      `export function setupMiddlewares(bot, config, manager, logger, dshCtx) {\n    ${marker}`,
+      "middleware setupMiddlewares signature",
+    );
+  }
+
+  const existingHookMarker =
+    "// Circle watch ingress runs after access control and before the @ mention gate.";
+  if (next.includes(existingHookMarker)) {
+    if (!next.includes("circle watch ingress message")) {
+      next = replaceOnce(
+        next,
+        "        if (ctx.message.kind === 'group' && ctx.message.groupOpenid) {\n",
+        "        if (ctx.message.kind === 'group' && ctx.message.groupOpenid) {\n" +
+          "            logger.info(`im-qqbot: circle watch ingress message id=${ctx.message.messageId} type=${ctx.message.rawEventType}`);\n",
+        "existing circle watch ingress body",
+      );
+    }
+  } else {
+    const insertionPoint =
+      "    // 4. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文";
+    const hook = `
+    // Circle watch ingress runs after access control and before the @ mention gate.
+    bot.use(async (ctx, next) => {
+        if (ctx.message.kind === 'group' && ctx.message.groupOpenid) {
+            logger.info(\`im-qqbot: circle watch ingress message id=\${ctx.message.messageId} type=\${ctx.message.rawEventType}\`);
+            const attachments = Array.isArray(ctx.message.attachments)
+                ? ctx.message.attachments.map((attachment) => ({
+                    content_type: attachment?.content_type,
+                    filename: attachment?.filename,
+                    size: attachment?.size,
+                }))
+                : [];
+            const mentioned = ctx.message.rawEventType === 'GROUP_AT_MESSAGE_CREATE'
+                || (Array.isArray(ctx.message.mentions)
+                    && ctx.message.mentions.some((mention) => mention?.is_you === true));
+            try {
+                await dshCtx.waterfall('qqbot/group-message', {
+                    id: ctx.message.messageId,
+                    groupOpenid: ctx.message.groupOpenid,
+                    senderId: ctx.message.senderId,
+                    senderName: messageSenderName(ctx.message),
+                    content: ctx.message.content,
+                    timestamp: ctx.message.timestamp,
+                    mentioned,
+                    rawEventType: ctx.message.rawEventType,
+                    attachments,
+                }, async () => undefined);
+            }
+            catch (err) {
+                logger.warn(\`im-qqbot: circle watch ingress failed: \${err instanceof Error ? err.message : String(err)}\`);
+            }
+        }
+        await next();
+    });
+`;
+    next = replaceOnce(
+      next,
+      insertionPoint,
+      `${hook}\n${insertionPoint}`,
+      "middleware insertion point",
+    );
+  }
+  return next;
+}
+
+function patchSdkBot(source) {
+  const marker = "// [qq-dota-circle-ingest-sdk]";
+  if (source.includes(marker)) return source;
+  const before = "        const augmented = { ...raw, replyTarget };";
+  const after = `${before}
+        ${marker}
+        const circleIngest = globalThis[Symbol.for('qq-dota.circle-watch.ingest')];
+        if (typeof circleIngest === 'function'
+            && (raw.rawEventType === 'GROUP_MESSAGE_CREATE'
+                || raw.rawEventType === 'GROUP_AT_MESSAGE_CREATE')) {
+            try {
+                await circleIngest(raw);
+            }
+            catch (err) {
+                this.logger.warn?.(\`[qqbot] circle ingress failed: \${err instanceof Error ? err.message : String(err)}\`);
+            }
+        }`;
+  return replaceOnce(source, before, after, "SDK inbound message anchor");
+}
+
+function replaceOnce(source, before, after, label) {
+  const first = source.indexOf(before);
+  if (first < 0) {
+    throw new Error(`${label} was not found in dsh-qqbot ${SUPPORTED_VERSION}`);
+  }
+  if (source.indexOf(before, first + before.length) >= 0) {
+    throw new Error(`${label} matched more than once in dsh-qqbot`);
+  }
+  return source.slice(0, first) + after + source.slice(first + before.length);
+}
+
+async function backupOnce(path) {
+  const backup = `${path}.circle-ingest.bak`;
+  try {
+    await readFile(backup, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    await copyFile(path, backup);
+  }
+}
+
+function readArgument(name) {
+  const index = process.argv.indexOf(name);
+  if (index >= 0) return process.argv[index + 1];
+  const prefix = `${name}=`;
+  return process.argv.find((argument) => argument.startsWith(prefix))?.slice(
+    prefix.length,
+  );
+}
+
+async function resolveSdkRoot(packageRoot) {
+  const candidates = [
+    join(packageRoot, "node_modules/@tencent-connect/qqbot-nodejs"),
+    join(dirname(packageRoot), "qqbot-nodejs"),
+    join(
+      dirname(dirname(packageRoot)),
+      "@tencent-connect/qqbot-nodejs",
+    ),
+  ];
+  for (const candidate of candidates) {
+    try {
+      await readFile(join(candidate, "package.json"), "utf8");
+      return candidate;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  throw new Error("qqbot-nodejs dependency directory was not found");
+}

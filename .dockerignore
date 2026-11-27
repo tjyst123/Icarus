@@ -1,0 +1,10 @@
+node_modules
+dist
+data
+logs
+.git
+.env
+config/config.json
+config/config.local.json
+*.pem
+*.key

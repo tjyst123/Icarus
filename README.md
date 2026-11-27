@@ -1,0 +1,347 @@
+# Icarus
+
+Icarus 是一个 QQ 群 Dota 2 数据分析机器人。它通过腾讯官方 QQ Bot SDK 接收消息，
+使用 OpenDota 获取公开比赛数据，并以确定性规则生成本地化分析、高清 PNG 报告、
+圈黑/圈白言论榜单和圈哥笑话。
+
+当前生产形态已经迁移为 DeepSeek Harness：
+
+- QQ 群由腾讯官方 `@tencent-connect/dsh-qqbot` 接入。
+- 每个群拥有独立 DSH 会话和多轮上下文。
+- Dota 查询和报告由 [dsh-plugin](dsh-plugin/index.mjs) 注册为原生工具。
+- QQ 开放平台开启“接收所有消息”后，版本锁定适配器在 QQ SDK 的入站入口把每条群消息
+  交给本地缓存与圈哥判定；未 @ 消息随后被原 mention gate 静默丢弃，不创建 Agent 回合。
+- 配置的主人 OpenID 可越过意图门禁，并由主 Agent 识别为“主人”。
+- 所有 Dota 分析工具都会生成 PNG，成功后立即结束本轮，QQ 只收到图片。
+- 群聊和私聊使用无角色扮演的中性 Dota 数据助手提示词；运行规则以
+  [dsh-profile/SOUL.MD](dsh-profile/SOUL.MD) 为唯一来源，由同步脚本生成 DSH prompt。
+
+旧的命令机器人代码仍保留用于回滚和工具实现；旧 systemd 服务保持禁用。部署细节见 [DeepSeek Harness 部署](docs/DSH_DEPLOYMENT.md)。
+
+## 功能
+
+- 账号查询：Rank、MMR 估算、胜负、近期表现和英雄池。
+- 生涯报告：历史胜率、年度活跃度、英雄强项/短板、分段适应、单排/五排差异和长期搭档。
+- 搭档报告：高胜率/低胜率搭档、位置冲突、主力英雄池重合和样本量提示。
+- 圈哥关系：以 Account ID `185012790` 为锚点判断圈白、圈黑、中立或无法判断；
+  判定后固定输出一段锐评，最近表现和全局表现只评价目标账号本人。
+- 圈哥言论档案：缓存所有群消息 30 秒，命中“圈”或“⭕”时把当前消息和前两条缓存消息
+  交给无工具 Agent，记录圈黑/圈白、1–100 强度和发送者。
+- 言论榜单：按本周、本月、今年统计圈黑榜和圈白榜，逐条展示用户与原始发言，输出
+  Markdown 与 1600 像素宽 PNG。
+- 自动榜单：周一、每月第一天、每年第一天 09:00 主动发送刚结束周期的对应榜单。
+- 比赛查询：结果、阵容、选手数据、经济/经验曲线和关键差距。
+- 支持 Dota Account ID 和 SteamID64。
+- 支持 OpenDota API Key、Mihomo HTTP/SOCKS5 代理和磁盘缓存。
+- 支持可选 OpenAI 兼容 LLM；默认关闭，关闭时使用本地模板。
+- 群白名单、仅 @ 回复门控、消息去重、请求限流和健康状态文件。
+
+## 部署环境
+
+生产已验证环境：
+
+| 组件 | 版本或要求 |
+| --- | --- |
+| 操作系统 | Ubuntu 24.04 LTS x86_64 |
+| Node.js | 推荐 `24.22.3`，最低 `22.5` |
+| DeepSeek Harness | `@deepseek-ai/dsh@0.2.2-rc.5` |
+| QQ 插件 | `@tencent-connect/dsh-qqbot@0.5.5` |
+| QQ SDK | `@tencent-connect/qqbot-nodejs@1.0.6` |
+| 进程管理 | systemd |
+| 推荐规格 | 2 vCPU、1.5 GiB 内存、10 GiB 可用磁盘 |
+
+运行要求：
+
+- QQ 开放平台中已创建机器人，并取得 AppID 和 AppSecret。
+- 机器人资料页开启“接收所有消息”；未开启时只能收到群内 `@机器人` 消息。
+- 需要主动榜单时，开启机器人主动消息权限。
+- 服务器可访问 `api.bot.qq.com`、QQ WebSocket 网关、OpenDota 和 DeepSeek API。
+- 使用群消息缓存时无需开放公网 HTTP 端口；服务只需要出站 HTTPS/WSS。
+- 如果需要通过代理访问 OpenDota 或 DeepSeek，可安装 Mihomo 或修改 systemd 代理配置。
+- SQLite 需要 Node 内置的 `node:sqlite`，因此不能使用低于 Node 22.5 的版本。
+
+## 配置
+
+复制占位配置并填写：
+
+```bash
+cp config/config.example.json config/config.json
+chmod 600 config/config.json
+```
+
+配置字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `qq.appId` | 是 | QQ 机器人 AppID |
+| `qq.appSecret` | 是 | QQ 机器人 AppSecret |
+| `qq.groupAllowlist` | 否 | 允许的 `group_openid`；空数组表示不限制 |
+| `openDota.apiKey` | 否 | OpenDota Key；匿名模式可运行 |
+| `openDota.proxyUrl` | 否 | Mihomo 的 HTTP 代理地址，如 `http://127.0.0.1:7890` |
+| `openDota.proxyUsername` | 否 | 代理认证用户名 |
+| `openDota.proxyPassword` | 否 | 代理认证密码 |
+| `llm.*` | 否 | OpenAI 兼容接口配置；`enabled=false` 时不使用，`thinking` 可设为 `disabled` |
+
+也可通过环境变量 `CONFIG_PATH` 指定配置文件位置。
+
+## 本地运行
+
+```bash
+npm install
+cp config/config.example.json config/config.json
+npm run build
+npm start
+```
+
+健康检查：
+
+```bash
+npm test
+npm run check
+npm run smoke:opendota
+cat data/health.json
+```
+
+OpenDota 联调可通过 `OPENDOTA_PROXY_URL`、`HTTPS_PROXY` 或 `HTTP_PROXY` 传入 Mihomo HTTP 代理。
+
+## 群内使用
+
+```text
+@机器人 /bot-help
+@机器人 /bot-me
+@机器人 分析账号 70388657 最近五局
+@机器人 看看比赛 9102627872，为什么天辉赢了
+@机器人 给账号 70388657 生成一份完整报告
+```
+
+原生斜杠命令由 QQ 插件直接处理；自然语言请求由 DSH Agent 处理。
+账号和比赛分析会自动生成 PNG，并在本轮回复后发送。
+
+生涯和搭档请求示例：
+
+```text
+@机器人 给账号 70388657 做一份完整生涯报告
+@机器人 看看 70388657 的圈黑圈白和队友位置冲突
+@机器人 分析账号 163266648 最近表现和整体水平
+@机器人 看看本周的圈黑榜和圈白榜
+@机器人 生成本月圈子榜
+@机器人 根据本周圈黑圈白 Top 10 来个圈哥笑话
+```
+
+圈哥笑话默认参考今年已有的圈黑、圈白各最多 10 条言论；也可以指定本周或本月。生成的
+是虚构 Dota 群聊段子，不会把群里的评价当作真实战绩，也不会点名发言群友。
+
+## 自动榜单
+
+`qq-dota-circle-report.timer` 每天 09:00（Asia/Shanghai）检查一次：
+
+- 周一发送上一周的“圈周榜”
+- 每月 1 日发送上一个月的“圈月榜”
+- 每年 1 月 1 日发送上一年的“圈年榜”
+
+定时任务通过 SQLite `scheduled_delivery` 表保证每个群、每个周期只发送一次。它独立于 QQ
+消息入站和 `requireMention: true` 门控，不会让机器人在群友聊天时逐条回复。
+QQ 机器人资料页还必须允许主动消息，否则发送会失败且不会标记为已发送。
+
+主人 OpenID 获取：
+
+```text
+@机器人 /bot-me
+```
+
+QQ 官方群事件返回成员 OpenID，不是数字 QQ 号。
+
+## 数据说明
+
+数据来自 OpenDota。OpenDota 是社区服务，原始数据来自 Valve WebAPI 并包含回放解析结果，不等同于 Valve 官方 SLA。输出会标记缓存时间和解析状态。
+
+群消息、圈哥言论、重试队列和主动发送状态统一保存在
+`data/circle-watch/circle-watch.sqlite`，启用 WAL 模式。普通消息在 30 秒后失效。
+缓存按稳定 `group_openid` 隔离；DSH Session 重置后仍会归入同一个群。
+分数仍用于内部排序，但不再在榜单中展示；每条记录显示用户、原文和发送时间。
+旧版 `message-cache.json`、`circle-opinions.jsonl` 等文件会在首次启动时自动迁移为
+带 `.migrated-*` 后缀的备份，不再作为运行时数据源。
+
+QQ 官方 v2 群事件目前只公开 `GROUP_MESSAGE_CREATE` 和 `GROUP_AT_MESSAGE_CREATE`，
+没有群消息撤回通知。本功能不处理撤回。
+
+## 生产部署
+
+生产入口使用 DeepSeek Harness。以下路径与当前 systemd unit 一致；部署到其他路径时，
+同步修改 unit 和命令中的路径。
+
+### 1. 创建用户与目录
+
+```bash
+sudo useradd --system --create-home \
+  --home-dir /var/lib/qq-dota-agent \
+  --shell /usr/sbin/nologin qqdota
+sudo install -d -o qqdota -g qqdota \
+  /opt/qq-dota-agent \
+  /opt/qq-dota-dsh \
+  /var/lib/qq-dota-agent
+
+sudo git clone git@github.com:tjyst123/Icarus.git /opt/qq-dota-agent
+sudo chown -R qqdota:qqdota /opt/qq-dota-agent
+cd /opt/qq-dota-agent
+```
+
+安装 Node.js `24.22.3`。systemd unit 默认从
+`/opt/node-v24.22.3-linux-x64/bin/node` 启动；如果使用其他安装路径，需要同时修改
+`deploy/qq-dota-dsh.service` 和 `deploy/qq-dota-circle-report.service`。
+
+### 2. 安装依赖并构建
+
+```bash
+sudo -u qqdota bash -lc \
+  'cd /opt/qq-dota-agent && npm ci && npm run check && npm run build'
+sudo -u qqdota bash -lc \
+  'cd /opt/qq-dota-agent/dsh-plugin && npm ci --omit=dev'
+```
+
+### 3. 安装 DeepSeek Harness
+
+```bash
+sudo -u qqdota bash -lc '
+  cd /opt/qq-dota-dsh &&
+  npm init -y &&
+  npm install --save-exact @deepseek-ai/dsh@0.2.2-rc.5
+'
+```
+
+创建 QQ 插件 profile，并安装本项目插件：
+
+```bash
+NODE_BIN=/opt/node-v24.22.3-linux-x64/bin/node
+DSH_BIN=/opt/qq-dota-dsh/node_modules/@deepseek-ai/dsh/lib/bin.js
+DSH_HOME=/opt/qq-dota-dsh/home
+
+sudo -u qqdota env HOME=/var/lib/qq-dota-agent DSH_HOME="$DSH_HOME" \
+  "$NODE_BIN" "$DSH_BIN" plugin --profile qqbot add \
+  @tencent-connect/dsh-qqbot@0.5.5
+
+sudo -u qqdota env HOME=/var/lib/qq-dota-agent DSH_HOME="$DSH_HOME" \
+  "$NODE_BIN" "$DSH_BIN" plugin --profile qqbot add \
+  -w file:/opt/qq-dota-agent/dsh-plugin
+
+sudo install -o qqdota -g qqdota -m 600 \
+  /opt/qq-dota-agent/dsh-profile/cordis.patch.yml \
+  /opt/qq-dota-dsh/home/profiles/qqbot/cordis.patch.yml
+```
+
+### 4. 配置环境变量
+
+真实凭证只放在服务器上的 `/etc/qq-dota-dsh.env`，不要提交到 Git。仓库中的
+`deploy/qq-dota-dsh.env.example` 只包含变量名和安全占位符。
+
+```bash
+sudo cp deploy/qq-dota-dsh.env.example /etc/qq-dota-dsh.env
+sudo chmod 640 /etc/qq-dota-dsh.env
+sudo chown root:qqdota /etc/qq-dota-dsh.env
+sudo editor /etc/qq-dota-dsh.env
+```
+
+至少填写：
+
+| 变量 | 用途 |
+| --- | --- |
+| `QQBOT_APPID` | QQ 机器人 AppID |
+| `QQBOT_SECRET` | QQ 机器人 AppSecret |
+| `DEEPSEEK_API_KEY` | 主 Agent 和言论判定的 DeepSeek Key |
+| `DEEPSEEK_BASE_URL` | DSH 使用的 DeepSeek Anthropic 兼容地址 |
+| `DOTA_CLASSIFIER_BASE_URL` | 意图分类器使用的 Chat Completions 地址 |
+| `QQBOT_MASTER_OPENIDS` | 管理员成员 OpenID，多个值使用英文逗号分隔 |
+
+如果通过 Mihomo 访问外部服务，再按实际端口填写 `DOTA_PROXY_URL`。如果服务器不使用
+Mihomo，需要移除 `deploy/qq-dota-dsh.service` 中的 `After`、`Wants` 和 `Requires`
+对 `mihomo.service` 的依赖。
+
+同时创建运行配置：
+
+```bash
+sudo -u qqdota cp config/config.example.json config/config.json
+sudo chmod 600 config/config.json
+sudo -u qqdota editor config/config.json
+```
+
+该文件中的 QQ 凭据用于插件自身加载配置；DSH 的 QQ 连接仍读取环境变量。不要将真实
+`config/config.json`、`.env`、代理密码或 OpenID 写入 README、Issue、日志或提交。
+
+### 5. 应用 QQ 入站补丁
+
+版本锁定补丁用于在 mention gate 前缓存全量群消息：
+
+```bash
+sudo -u qqdota /opt/node-v24.22.3-linux-x64/bin/node \
+  /opt/qq-dota-agent/scripts/patch-dsh-qqbot.mjs \
+  --package /opt/qq-dota-dsh/home/profiles/qqbot/node_modules/@tencent-connect/dsh-qqbot
+
+sudo -u qqdota /opt/node-v24.22.3-linux-x64/bin/node \
+  /opt/qq-dota-agent/scripts/patch-dsh-qqbot.mjs \
+  --package /opt/qq-dota-dsh/home/profiles/qqbot/node_modules/@tencent-connect/dsh-qqbot \
+  --check
+```
+
+补丁只适配 `@tencent-connect/dsh-qqbot@0.5.5` 和
+`@tencent-connect/qqbot-nodejs@1.0.6`。升级任一依赖后必须先复核上游入站结构并重跑测试。
+
+### 6. 安装 systemd 服务
+
+```bash
+sudo cp deploy/qq-dota-dsh.service /etc/systemd/system/
+sudo cp deploy/qq-dota-circle-report.service /etc/systemd/system/
+sudo cp deploy/qq-dota-circle-report.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now qq-dota-dsh.service
+sudo systemctl enable --now qq-dota-circle-report.timer
+```
+
+主服务使用 WebSocket 出站连接，不需要开放入站 HTTP 端口。安全组只应开放受限来源的
+SSH。运行数据保存在 `/opt/qq-dota-agent/data`，SQLite 使用 WAL 模式。
+
+### 7. 验证
+
+```bash
+systemctl status qq-dota-dsh.service
+systemctl status qq-dota-circle-report.timer
+journalctl -u qq-dota-dsh.service -n 200 --no-pager
+sudo -u qqdota test -r /etc/qq-dota-dsh.env && echo env-ok
+```
+
+然后在群内依次验证：
+
+```text
+@机器人 你是谁
+@机器人 看看本周圈黑榜和圈白榜
+@机器人 根据本周圈黑圈白 Top 10 来个圈哥笑话
+```
+
+未 `@` 的群消息只能进入缓存和言论判定，不应收到逐条回复。
+
+### Docker 部署
+
+仓库仍保留旧的命令机器人 Docker 方式，用于本地验证或回滚：
+
+```bash
+cp config/config.example.json config/config.json
+chmod 600 config/config.json
+docker compose up -d --build
+docker compose logs -f --tail=200
+```
+
+Docker 容器内的 `127.0.0.1` 指向容器自身。通过 Mihomo 访问 OpenDota 时，应在
+`openDota.proxyUrl` 中使用宿主机网关地址，或直接使用宿主机进程部署。完整说明见
+[传统部署](docs/DEPLOYMENT.md)和[DeepSeek Harness 部署](docs/DSH_DEPLOYMENT.md)。
+
+## 更新提示词
+
+修改 [dsh-profile/SOUL.MD](dsh-profile/SOUL.MD) 后执行：
+
+```bash
+npm run sync:persona
+npm run check:persona
+```
+
+`sync:persona` 会把同一份角色正文同步到 DSH profile 的群聊和私聊 prompt，并保留
+QQ 群身份识别、Dota 工具调用和 PNG 交付规则。部署时更新
+[dsh-profile/cordis.patch.yml](dsh-profile/cordis.patch.yml) 并重启 `qq-dota-dsh.service`。

@@ -1,0 +1,33 @@
+{
+  "name": "qq-dota-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "QQ group Dota 2 query and analysis bot",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/main.js",
+    "dev": "node --watch --loader ts-node/esm src/main.ts",
+    "test": "tsx --test tests/**/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check": "npm run typecheck && npm test && npm run check:persona",
+    "check:persona": "node scripts/sync-persona.mjs --check",
+    "sync:persona": "node scripts/sync-persona.mjs",
+    "smoke:opendota": "tsx scripts/smoke-opendota.ts",
+    "smoke:live": "node scripts/live-check.mjs",
+    "smoke:agent": "node scripts/live-agent-check.mjs",
+    "report:circle": "node scripts/send-circle-ranking.mjs"
+  },
+  "dependencies": {
+    "@tencent-connect/qqbot-nodejs": "1.0.6",
+    "undici": "^7.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "qq": {
+    "appId": "",
+    "appSecret": "",
+    "transport": "websocket",
+    "groupAllowlist": [],
+    "requireMention": true,
+    "markdownSupport": true
+  },
+  "openDota": {
+    "baseUrl": "https://api.opendota.com/api",
+    "apiKey": "",
+    "proxyUrl": "",
+    "proxyUsername": "",
+    "proxyPassword": "",
+    "timeoutMs": 12000,
+    "maxRetries": 2,
+    "rateLimitPerMinute": 50,
+    "cache": {
+      "directory": "data/cache",
+      "playerTtlSeconds": 900,
+      "recentMatchesTtlSeconds": 300,
+      "matchTtlSeconds": 86400,
+      "heroesTtlSeconds": 86400
+    }
+  },
+  "analysis": {
+    "recentMatchLimit": 20
+  },
+  "llm": {
+    "enabled": false,
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "",
+    "thinking": "disabled",
+    "proxyUrl": "",
+    "timeoutMs": 30000
+  },
+  "server": {
+    "logLevel": "info",
+    "logFile": "",
+    "healthFile": "data/health.json"
+  }
+}

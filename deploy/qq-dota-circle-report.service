@@ -1,0 +1,27 @@
+[Unit]
+Description=Send due QQ circle leaderboard reports
+After=network-online.target qq-dota-dsh.service
+Wants=network-online.target qq-dota-dsh.service
+
+[Service]
+Type=oneshot
+User=qqdota
+Group=qqdota
+WorkingDirectory=/opt/qq-dota-agent
+Environment=HOME=/var/lib/qq-dota-agent
+Environment=NODE_ENV=production
+Environment=PATH=/opt/node-v24.22.3-linux-x64/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DOTA_AGENT_ROOT=/opt/qq-dota-agent
+Environment=DOTA_REPORT_DIR=/opt/qq-dota-agent/data/reports
+Environment=DOTA_CIRCLE_WATCH_DIR=/opt/qq-dota-agent/data/circle-watch
+Environment=DOTA_QQBOT_DATA_DIR=/var/lib/qq-dota-agent/.dsh-qqbot
+EnvironmentFile=/etc/qq-dota-dsh.env
+ExecStart=/opt/node-v24.22.3-linux-x64/bin/node /opt/qq-dota-agent/scripts/send-circle-ranking.mjs --period auto
+TimeoutStartSec=180
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/qq-dota-agent/data /var/lib/qq-dota-agent
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

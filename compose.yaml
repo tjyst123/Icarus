@@ -1,0 +1,22 @@
+services:
+  qq-dota-agent:
+    build: .
+    container_name: qq-dota-agent
+    restart: unless-stopped
+    volumes:
+      - ./config/config.json:/app/config/config.json:ro
+      - ./data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

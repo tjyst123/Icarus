@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check for QQ circle leaderboard delivery
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Shanghai
+Persistent=true
+AccuracySec=30s
+Unit=qq-dota-circle-report.service
+
+[Install]
+WantedBy=timers.target
