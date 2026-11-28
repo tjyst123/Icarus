@@ -555,7 +555,7 @@ function parseTool() {
         return [{ type: "text", text: value.message }];
       },
     },
-    timeoutMs: 30_000,
+    timeoutMs: 45_000,
     async execute(args) {
       const matchId = normalizeMatchId(String(args.match_id));
       const jobId = await data.requestMatchParse(matchId);
