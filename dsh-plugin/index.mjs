@@ -1106,13 +1106,17 @@ async function resolveGroupKey(sessionId) {
   for (const path of qqbotPrefsPaths) {
     try {
       const prefs = JSON.parse(await readFile(path, "utf8"));
-      const sessionKey = Object.entries(prefs?.sessionIds || {}).find(
-        ([, mappedSessionId]) => mappedSessionId === sessionId,
-      )?.[0];
-      const match =
-        typeof sessionKey === "string"
-          ? sessionKey.match(/^qqbot:[^:]+:group:(.+)$/)
-          : undefined;
+      const match = Object.entries(prefs?.sessionIds || {})
+        .filter(
+          ([sessionKey, mappedSessionId]) =>
+            mappedSessionId === sessionId &&
+            typeof sessionKey === "string" &&
+            /^qqbot:[^:]+:group:/.test(sessionKey),
+        )
+        .map(([sessionKey]) =>
+          sessionKey.match(/^qqbot:[^:]+:group:(.+)$/),
+        )
+        .find(Boolean);
       const groupKey = match?.[1]?.trim();
       if (groupKey) {
         resolvedGroupKeys.set(sessionId, groupKey);
@@ -1131,6 +1135,10 @@ async function resolveGroupKey(sessionId) {
   logger.warn("QQ group id unavailable; using DSH session id", { sessionId });
   resolvedGroupKeys.set(sessionId, sessionId);
   return sessionId;
+}
+
+export async function resolveCircleGroupKey(sessionId) {
+  return resolveGroupKey(sessionId);
 }
 
 async function ingestGroupMessage(payload) {

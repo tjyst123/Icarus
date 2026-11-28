@@ -122,6 +122,7 @@ await writeFile(
     overrides: {},
     presets: {},
     sessionIds: {
+      "qqbot:smoke-app:c2c:smoke-user": "smoke-session",
       "qqbot:smoke-app:group:smoke-group-stable": "smoke-session",
     },
   }),
@@ -165,6 +166,10 @@ try {
 
   const plugin = await import(
     `${pathToFileURL(join(root, "dsh-plugin/index.mjs")).href}?smoke=${Date.now()}`
+  );
+  assert.equal(
+    await plugin.resolveCircleGroupKey("smoke-session"),
+    "smoke-group-stable",
   );
   const tools = new Map();
   let groupMessageIngress;
