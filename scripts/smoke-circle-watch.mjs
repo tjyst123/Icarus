@@ -131,9 +131,11 @@ try {
     ["u-white-a", "阿白", "white", 92, "夸圈哥稳"],
     ["u-white-a", "阿白", "white", 61, "继续维护圈哥"],
     ["u-white-b", "小白", "white", 84, "圈哥这波很亮眼"],
+    ["u-white-c", "复读白", "white", 99, "夸圈哥稳"],
     ["u-black-a", "老黑", "black", -96, "嘲讽圈哥"],
     ["u-black-a", "老黑", "black", -73, "继续上强度"],
     ["u-black-b", "路人黑", "black", -55, "负面评价"],
+    ["u-black-c", "复读黑", "black", -99, "嘲讽圈哥"],
   ];
   for (const [senderId, senderName, stance, score, reason] of records) {
     await store.recordOpinion({
@@ -285,6 +287,10 @@ try {
     },
   );
   assert.match(result.markdown, /# 圈周榜/);
+  assert.match(result.markdown, /去重后：圈黑 4 条 · 圈白 3 条/);
+  assert.doesNotMatch(result.markdown, /复读白|复读黑/);
+  assert.match(result.markdown, /圈黑：老黑（2 条）/);
+  assert.match(result.markdown, /圈白：阿白（2 条）/);
   assert.equal((await readFile(result.path)).subarray(1, 4).toString("ascii"), "PNG");
   const previousWeek = await tools.get("dota_circle_rankings").execute(
     { period: "week", period_offset: "previous" },

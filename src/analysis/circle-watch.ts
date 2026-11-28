@@ -55,6 +55,12 @@ export interface CircleStatementEntry {
   messageAt: number;
 }
 
+export interface CircleSpeakerEntry {
+  senderId: string;
+  senderName: string;
+  count: number;
+}
+
 export interface CircleBoardSnapshot {
   period: CircleRankingPeriod;
   label: string;
@@ -62,6 +68,8 @@ export interface CircleBoardSnapshot {
   endAt: number;
   white: CircleStatementEntry[];
   black: CircleStatementEntry[];
+  whiteTopSpeaker: CircleSpeakerEntry | undefined;
+  blackTopSpeaker: CircleSpeakerEntry | undefined;
   whiteCount: number;
   blackCount: number;
   participants: number;
@@ -179,19 +187,35 @@ export function buildCircleBoards(
     return time >= bounds.startAt && time < bounds.endAt;
   });
 
-  const white = selectStatements(selected, "white");
-  const black = selectStatements(selected, "black");
-  const participants = new Set(
-    [...white, ...black].map((entry) => entry.senderId),
-  ).size;
+  const unique = deduplicateStatements(
+    selected.filter(
+      (opinion) =>
+        (opinion.stance === "white" || opinion.stance === "black") &&
+        opinion.score !== 0,
+    ),
+  );
+  const whiteOpinions = unique.filter(
+    (opinion) => opinion.stance === "white",
+  );
+  const blackOpinions = unique.filter(
+    (opinion) => opinion.stance === "black",
+  );
+  const white = selectStatements(whiteOpinions, "white").slice(0, 10);
+  const black = selectStatements(blackOpinions, "black").slice(0, 10);
+  const participants = new Set([
+    ...whiteOpinions.map((opinion) => opinion.senderId),
+    ...blackOpinions.map((opinion) => opinion.senderId),
+  ]).size;
   return {
     period,
     label: periodLabel(period),
     ...bounds,
     white,
     black,
-    whiteCount: white.length,
-    blackCount: black.length,
+    whiteTopSpeaker: selectTopSpeaker(whiteOpinions),
+    blackTopSpeaker: selectTopSpeaker(blackOpinions),
+    whiteCount: whiteOpinions.length,
+    blackCount: blackOpinions.length,
     participants,
   };
 }
@@ -214,13 +238,18 @@ export function renderCircleRankingMarkdown(
     `# ${circleBoardTitle(snapshot.period)}`,
     "",
     `统计窗口：${formatInstant(snapshot.startAt)} 至 ${formatInstant(snapshot.endAt)}`,
-    `参与用户：${snapshot.participants} 人`,
+    `去重后：圈黑 ${snapshot.blackCount} 条 · 圈白 ${snapshot.whiteCount} 条 · ${snapshot.participants} 人参与`,
     "",
-    board("圈黑", snapshot.black),
+    "### 本期发言最多",
     "",
-    board("圈白", snapshot.white),
+    `- 圈黑：${renderTopSpeaker(snapshot.blackTopSpeaker)}`,
+    `- 圈白：${renderTopSpeaker(snapshot.whiteTopSpeaker)}`,
     "",
-    "> 榜单仅展示言论用户和内容；排序使用未展示的判定强度。",
+    board("圈黑 Top 10", snapshot.black),
+    "",
+    board("圈白 Top 10", snapshot.white),
+    "",
+    "> 复读消息只保留周期内首条；每个榜单最多显示 10 条，排序使用未展示的判定强度。",
   ].join("\n");
 }
 
@@ -340,6 +369,78 @@ function selectStatements(
       content: opinion.content,
       messageAt: messageAt(opinion),
     }));
+}
+
+function deduplicateStatements(
+  opinions: CircleOpinionRecord[],
+): CircleOpinionRecord[] {
+  const sorted = [...opinions].sort((left, right) => {
+    const leftAt = left.messageAt ?? Date.parse(left.analyzedAt);
+    const rightAt = right.messageAt ?? Date.parse(right.analyzedAt);
+    return (
+      leftAt - rightAt ||
+      left.messageId.localeCompare(right.messageId, "en")
+    );
+  });
+  const seen = new Set<string>();
+  return sorted.filter((opinion) => {
+    const key = normalizeStatementContent(opinion.content);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function normalizeStatementContent(content: string): string {
+  return content
+    .normalize("NFKC")
+    .replace(/[\uFE0E\uFE0F]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function selectTopSpeaker(
+  opinions: CircleOpinionRecord[],
+): CircleSpeakerEntry | undefined {
+  const speakers = new Map<
+    string,
+    CircleSpeakerEntry & { latestAt: number }
+  >();
+  for (const opinion of opinions) {
+    const messageAt = opinion.messageAt ?? Date.parse(opinion.analyzedAt);
+    const existing = speakers.get(opinion.senderId);
+    if (existing) {
+      existing.count += 1;
+      if (messageAt >= existing.latestAt) {
+        existing.senderName = opinion.senderName;
+        existing.latestAt = messageAt;
+      }
+    } else {
+      speakers.set(opinion.senderId, {
+        senderId: opinion.senderId,
+        senderName: opinion.senderName,
+        count: 1,
+        latestAt: messageAt,
+      });
+    }
+  }
+  const [top] = [...speakers.values()].sort(
+    (left, right) =>
+      right.count - left.count ||
+      right.latestAt - left.latestAt ||
+      left.senderId.localeCompare(right.senderId, "en"),
+  );
+  return top
+    ? {
+        senderId: top.senderId,
+        senderName: top.senderName,
+        count: top.count,
+      }
+    : undefined;
+}
+
+function renderTopSpeaker(speaker?: CircleSpeakerEntry): string {
+  return speaker ? `${speaker.senderName}（${speaker.count} 条）` : "暂无记录";
 }
 
 function periodLabel(period: CircleRankingPeriod): string {

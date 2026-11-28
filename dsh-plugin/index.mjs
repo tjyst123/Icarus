@@ -711,7 +711,7 @@ function circleRankingTool() {
   return {
     name: "dota_circle_rankings",
     description:
-      "读取群聊中已记录的圈哥相关言论，生成本周、本月或今年的圈黑榜和圈白榜 PNG。用户提到圈黑榜、圈白榜、圈子榜、圈哥言论排行、本周/本月/今年谁最黑或谁最白时调用。",
+      "读取群聊中已记录的圈哥相关言论，按复读消息保留首条，生成本周、本月或今年的圈黑 Top 10、圈白 Top 10 及双方发言最多者 PNG。用户提到圈黑榜、圈白榜、圈子榜、圈哥言论排行、本周/本月/今年谁最黑或谁最白时调用。",
     parameters: {
       type: "object",
       properties: {
@@ -1714,6 +1714,17 @@ async function renderCircleRankingPng(snapshot) {
       minute: "2-digit",
       hour12: false,
     }).format(new Date(timestamp));
+  const activeSpeakerCard = (x, label, speaker, accent) => {
+    const name = speaker ? clipText(speaker.senderName, 24) : "暂无记录";
+    const count = speaker ? `${speaker.count} 条` : "0 条";
+    return `<g>
+      <rect x="${x}" y="452" width="500" height="124" rx="22" fill="#0f1826" stroke="#243247"/>
+      <rect x="${x + 22}" y="470" width="34" height="3" rx="1.5" fill="${accent}"/>
+      <text x="${x + 22}" y="496" class="label">${label}</text>
+      <text x="${x + 22}" y="548" class="statement-name">${xml(name)}</text>
+      <text x="${x + 476}" y="548" class="active-count" text-anchor="end" fill="${accent}">${count}</text>
+    </g>`;
+  };
   const layoutStatements = (entries, startY, accent, rankFill) => {
     let y = startY;
     const cards = entries.map((entry) => {
@@ -1748,7 +1759,8 @@ async function renderCircleRankingPng(snapshot) {
     };
   };
 
-  const blackStartY = 474;
+  const blackTitleY = 628;
+  const blackStartY = blackTitleY + 46;
   const blackLayout = layoutStatements(
     snapshot.black,
     blackStartY,
@@ -1768,19 +1780,22 @@ async function renderCircleRankingPng(snapshot) {
   const svg = pageSvg(1180, pageHeight, `
     <text x="78" y="92" class="eyebrow">IKAROS · CIRCLE SIGNAL</text>
     <text x="78" y="162" class="title">${xml(circleBoardTitle(snapshot.period))}</text>
-    <text x="78" y="205" class="sub">${formatBoundary(snapshot.startAt)} — ${formatBoundary(snapshot.endAt)} · 共 ${snapshot.whiteCount + snapshot.blackCount} 条 · ${snapshot.participants} 位群友</text>
+    <text x="78" y="205" class="sub">${formatBoundary(snapshot.startAt)} — ${formatBoundary(snapshot.endAt)} · 去重后 ${snapshot.whiteCount + snapshot.blackCount} 条 · ${snapshot.participants} 位群友</text>
     ${card(78, 250, 300, 124, "圈黑", snapshot.blackCount, "metric-sm")}
     ${card(400, 250, 300, 124, "圈白", snapshot.whiteCount, "metric-sm")}
     ${card(722, 250, 300, 124, "群友", snapshot.participants, "metric-sm")}
-    <circle cx="82" cy="426" r="5" fill="#fb7185"/>
-    <text x="100" y="433" class="board-title" fill="#ff9aaa">圈黑</text>
+    <text x="78" y="428" class="board-title" fill="#f2f6fc">本期发言最多</text>
+    ${activeSpeakerCard(78, "圈黑发言最多", snapshot.blackTopSpeaker, "#fb7185")}
+    ${activeSpeakerCard(602, "圈白发言最多", snapshot.whiteTopSpeaker, "#5ee0ad")}
+    <circle cx="82" cy="${blackTitleY - 7}" r="5" fill="#fb7185"/>
+    <text x="100" y="${blackTitleY}" class="board-title" fill="#ff9aaa">圈黑 Top 10</text>
     ${blackLayout.body}
     <circle cx="82" cy="${whiteTitleY - 7}" r="5" fill="#5ee0ad"/>
-    <text x="100" y="${whiteTitleY}" class="board-title" fill="#8af0c9">圈白</text>
+    <text x="100" y="${whiteTitleY}" class="board-title" fill="#8af0c9">圈白 Top 10</text>
     ${whiteLayout.body}
     <line x1="78" y1="${noteY - 38}" x2="1102" y2="${noteY - 38}" stroke="#243247"/>
-    <text x="78" y="${noteY}" class="small">榜单只展示用户与原始言论；排序强度仅用于排列，不在画面中公开。</text>
-    <text x="78" y="${noteY + 38}" class="foot">SOURCE: CACHED QQ GROUP MESSAGES + AGENT CLASSIFICATION · USER + CONTENT ONLY</text>
+    <text x="78" y="${noteY}" class="small">复读消息只保留首条；每个榜单最多展示 10 条，排序强度不在画面中公开。</text>
+    <text x="78" y="${noteY + 38}" class="foot">SOURCE: DEDUPLICATED QQ GROUP MESSAGES + AGENT CLASSIFICATION · TOP 10 + MOST ACTIVE</text>
   `);
   return writeRenderedPng(`circle-ranking-${snapshot.period}`, svg);
 }
@@ -1812,6 +1827,7 @@ function pageSvg(width, height, body) {
       .statement-name{fill:#f2f6fc;font-size:23px;font-weight:650;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
       .statement-content{fill:#d6dfec;font-size:25px;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
       .statement-time{fill:#77869b;font-size:17px;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
+      .active-count{font-size:20px;font-weight:700;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
       .avatar-letter{font-size:17px;font-weight:800;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
       .foot{fill:#64748b;font-size:16px;letter-spacing:1px;font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Zen Hei",sans-serif}
     </style>

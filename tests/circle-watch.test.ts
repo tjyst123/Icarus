@@ -282,7 +282,7 @@ test("uses circle board titles for each ranking period", () => {
   assert.equal(circleBoardTitle("year"), "圈年榜");
 });
 
-test("lists every black and white statement with its author and content", () => {
+test("deduplicates repeated statements by keeping the earliest occurrence", () => {
   const base = {
     groupKey: "group-1",
     context: [],
@@ -314,6 +314,18 @@ test("lists every black and white statement with its author and content", () => 
       },
       {
         ...base,
+        messageId: "a1-repeat",
+        senderId: "c",
+        senderName: "丙",
+        content: " 夸甲一 ",
+        stance: "white",
+        score: 100,
+        reason: "复读",
+        messageAt: base.messageAt + 2_000,
+        analyzedAt: "2026-11-27T02:02:00.000Z",
+      },
+      {
+        ...base,
         messageId: "b1",
         senderId: "b",
         senderName: "乙",
@@ -331,6 +343,18 @@ test("lists every black and white statement with its author and content", () => 
         stance: "black",
         score: -20,
         reason: "继续黑",
+      },
+      {
+        ...base,
+        messageId: "b1-repeat",
+        senderId: "c",
+        senderName: "丙",
+        content: "黑乙一",
+        stance: "black",
+        score: -100,
+        reason: "复读",
+        messageAt: base.messageAt + 2_000,
+        analyzedAt: "2026-11-27T02:02:00.000Z",
       },
       {
         ...base,
@@ -375,13 +399,20 @@ test("lists every black and white statement with its author and content", () => 
   assert.equal(snapshot.whiteCount, 2);
   assert.equal(snapshot.blackCount, 2);
   assert.equal(snapshot.participants, 2);
+  assert.equal(snapshot.whiteTopSpeaker?.senderName, "甲（新）");
+  assert.equal(snapshot.whiteTopSpeaker?.count, 2);
+  assert.equal(snapshot.blackTopSpeaker?.senderName, "乙");
+  assert.equal(snapshot.blackTopSpeaker?.count, 2);
   const markdown = renderCircleRankingMarkdown(snapshot);
   assert.match(markdown, /夸甲一/);
   assert.match(markdown, /黑乙二/);
+  assert.match(markdown, /本期发言最多/);
+  assert.match(markdown, /圈黑：乙（2 条）/);
+  assert.doesNotMatch(markdown, /丙/);
   assert.doesNotMatch(markdown, /\d+ 分/);
 });
 
-test("selects at most ten black and ten white statements for a circle joke", () => {
+test("limits both circle boards to ten and reports the most active speakers", () => {
   const messageAt = Date.parse("2026-11-27T02:00:00.000Z");
   const base = {
     groupKey: "group-1",
@@ -416,10 +447,21 @@ test("selects at most ten black and ten white statements for a circle joke", () 
   );
 
   const material = buildCircleJokeMaterial(snapshot);
+  assert.equal(snapshot.white.length, 10);
+  assert.equal(snapshot.black.length, 10);
+  assert.equal(snapshot.whiteCount, 12);
+  assert.equal(snapshot.blackCount, 12);
+  assert.equal(snapshot.whiteTopSpeaker?.count, 12);
+  assert.equal(snapshot.blackTopSpeaker?.count, 12);
   assert.equal(material.white.length, 10);
   assert.equal(material.black.length, 10);
   assert.equal(material.white[0]?.content, "圈白素材 0");
   assert.equal(material.black[0]?.content, "圈黑素材 0");
+  const markdown = renderCircleRankingMarkdown(snapshot);
+  assert.match(markdown, /### 圈黑 Top 10/);
+  assert.match(markdown, /### 圈白 Top 10/);
+  assert.match(markdown, /圈黑：群友（12 条）/);
+  assert.match(markdown, /圈白：群友（12 条）/);
 
   const prompt = renderCircleJokeMaterial(material);
   assert.match(prompt, /圈黑 Top 10/);
