@@ -1102,13 +1102,26 @@ function parseCircleJokeCandidates(raw) {
     throw new Error("circle joke model returned no candidates");
   }
   const candidates = parsed.candidates
-    .filter((item) => typeof item === "string")
+    .map(circleJokeCandidateText)
+    .filter(Boolean)
     .map(normalizeCircleJoke)
     .filter(isUsableCircleJoke);
   if (candidates.length === 0) {
     throw new Error("circle joke model returned no usable candidates");
   }
   return [...new Set(candidates)].slice(0, 10);
+}
+
+function circleJokeCandidateText(item) {
+  if (typeof item === "string") return item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) return "";
+  for (const key of ["joke", "text", "content", "line"]) {
+    if (typeof item[key] === "string") return item[key];
+  }
+  if (typeof item.setup === "string" && typeof item.punchline === "string") {
+    return `${item.setup}\n${item.punchline}`;
+  }
+  return "";
 }
 
 function normalizeCircleJoke(value) {
@@ -1149,8 +1162,20 @@ async function generateCircleJokeWithSkill(material) {
       maxTokens: 260,
     },
   );
-  const finalJoke = normalizeCircleJoke(edited);
+  const editedCandidate = parseCircleJokeObject(edited) ?? edited;
+  const finalJoke = normalizeCircleJoke(editedCandidate);
   return isUsableCircleJoke(finalJoke) ? finalJoke : candidates[0];
+}
+
+function parseCircleJokeObject(raw) {
+  const trimmed = String(raw).trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return circleJokeCandidateText(parsed) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function buildCareerReport(accountId, exec, matchLimit) {
