@@ -132,7 +132,10 @@ OpenDota 联调可通过 `OPENDOTA_PROXY_URL`、`HTTPS_PROXY` 或 `HTTP_PROXY` �
 ```
 
 圈哥笑话默认参考今年已有的圈黑、圈白各最多 10 条言论；也可以指定本周或本月。生成的
-是虚构 Dota 群聊段子，不会把群里的评价当作真实战绩，也不会点名发言群友。
+是虚构 Dota 群聊短梗。工具直接加载 MIT 许可的
+[writing-humorous-content](dsh-plugin/skills/vendor/writing-humorous-content/SKILL.md) 原版
+skill 和完整 playbook：模型先生成多条不同机制的候选，再由同 skill 编辑为一个成品，主
+Agent 原样输出，不做二次润色。不会把群里的评价当作真实战绩或点名发言群友。
 
 圈榜人工评审在独立网页完成，QQ 只返回一条群专属入口链接。群友首次进入时填写群内
 昵称；页面支持周期和分类筛选、列表评审、逐条评审及快捷键。同一昵称在同群内不能重复，

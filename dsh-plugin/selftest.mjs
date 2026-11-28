@@ -147,8 +147,7 @@ const joke = await tools.get("dota_circle_joke").execute(
   { agent: { session: { header: { id: "joke-session" } } } },
 );
 assert.equal(joke.hasData, false);
-assert.match(joke.material, /圈黑 Top 0/);
-assert.match(joke.material, /圈白 Top 0/);
+assert.match(joke.joke, /暂时没有足够素材/);
 
 let nextCalled = false;
 let enteredMessages;

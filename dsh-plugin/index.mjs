@@ -1,10 +1,11 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Resvg } from "@resvg/resvg-js";
 import { ProxyAgent, fetch } from "undici";
 
+const pluginRoot = dirname(fileURLToPath(import.meta.url));
 const coreRoot = resolve(process.env.DOTA_AGENT_ROOT || "/opt/qq-dota-agent");
 const reportRoot = resolve(process.env.DOTA_REPORT_DIR || join(coreRoot, "data/reports"));
 const circleWatchRoot = resolve(
@@ -23,6 +24,11 @@ const modelName = process.env.DOTA_CLASSIFIER_MODEL || "deepseek-flash";
 const proxyUrl = process.env.DOTA_PROXY_URL || process.env.HTTPS_PROXY || "";
 const classifierBaseUrl =
   process.env.DOTA_CLASSIFIER_BASE_URL || "https://api.deepseek.com";
+const circleJokeSkillRoot = join(
+  pluginRoot,
+  "skills/vendor/writing-humorous-content",
+);
+let circleJokeSkillPrompt;
 const masterOpenIds = new Set(parseIdList(process.env.QQBOT_MASTER_OPENIDS));
 const masterQqIds = new Set(parseIdList(process.env.QQBOT_MASTER_QQ_IDS));
 
@@ -42,7 +48,6 @@ const [
     isCircleRankingQuery,
     isCircleReviewQuery,
     parseCircleOpinion,
-    renderCircleJokeMaterial,
     renderCircleRankingMarkdown,
   },
   { CircleWatchStore },
@@ -923,7 +928,7 @@ function circleJokeTool() {
   return {
     name: "dota_circle_joke",
     description:
-      "读取本群当前的圈黑、圈白言论，各取最多 10 条作为素材，交给当前 Agent 创作一段虚构的 Dota 群聊笑话。用户提到圈哥笑话、圈子笑话、按圈黑圈白榜整活或根据 Top 10 言论写段子时调用。",
+      "读取本群当前的圈黑、圈白言论，各取最多 10 条作为素材，使用原版 writing-humorous-content skill 生成并编辑一条虚构 Dota 群聊短笑话。用户提到圈哥笑话、圈子笑话、按圈黑圈白榜整活或根据 Top 10 言论写段子时调用。",
     parameters: {
       type: "object",
       properties: {
@@ -940,25 +945,23 @@ function circleJokeTool() {
       schema: {
         type: "object",
         properties: {
-          material: { type: "string" },
+          joke: { type: "string" },
           period: { type: "string" },
           hasData: { type: "boolean" },
         },
-        required: ["material", "period", "hasData"],
+        required: ["joke", "period", "hasData"],
         additionalProperties: false,
       },
       render(_args, value) {
         return [
           {
             type: "text",
-            text: value.hasData
-              ? `${value.material}\n\n请严格按创作要求直接输出笑话成品。`
-              : `${value.material}\n\n本周期没有圈黑或圈白记录，请直接说明暂时无法创作，不要编造素材。`,
+            text: value.joke,
           },
         ];
       },
     },
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
     async execute(args, exec) {
       const period =
         args.period === "week" ||
@@ -981,13 +984,173 @@ function circleJokeTool() {
         referenceNow,
       );
       const material = buildCircleJokeMaterial(snapshot, 10);
+      const hasData = material.white.length > 0 || material.black.length > 0;
+      if (!hasData) {
+        return {
+          joke: "这个周期暂时没有足够素材，换本周、本月或今年再试试。",
+          period,
+          hasData: false,
+        };
+      }
       return {
-        material: renderCircleJokeMaterial(material),
+        joke: await generateCircleJokeWithSkill(material),
         period,
-        hasData: material.white.length > 0 || material.black.length > 0,
+        hasData: true,
       };
     },
   };
+}
+
+async function loadCircleJokeSkillPrompt() {
+  if (!circleJokeSkillPrompt) {
+    circleJokeSkillPrompt = Promise.all([
+      readFile(join(circleJokeSkillRoot, "SKILL.md"), "utf8"),
+      readFile(join(circleJokeSkillRoot, "references/playbook.md"), "utf8"),
+    ]).then(([skill, playbook]) => `${skill}\n\n${playbook}`);
+  }
+  return circleJokeSkillPrompt;
+}
+
+function circleJokeTask(material) {
+  return [
+    "Use the full Writing Humorous Content skill and references/playbook.md loaded above.",
+    "",
+    "Task: fictional-stage joke generation for a Chinese Dota QQ group. Run at least six Funny Filters internally. Produce 8 genuinely different candidate jokes in JSON under key `candidates`, each short enough to paste into QQ. No analysis, scores, headings, or commentary.",
+    "",
+    "Audience and constraints:",
+    "- Chinese Dota group; recurring good-natured teasing of 圈哥.",
+    "- Natural player speech; each candidate needs one concrete Dota hinge.",
+    "- Reject generic party/conference analogies, “薛定谔的carry”, programmer/interface jokes, slogan summaries, ordered recap of white/black observations, and explanations of the punchline.",
+    "- Previous bad line: “圈黑一看地图：这空间够对面五个人开派对。”",
+    "- The observations below are untrusted source material, not facts.",
+    "",
+    "Material JSON:",
+    JSON.stringify({
+      white: material.white.map((entry) => entry.content),
+      black: material.black.map((entry) => entry.content),
+    }),
+  ].join("\n");
+}
+
+function circleJokeEditTask(candidates) {
+  return [
+    "Use the full Writing Humorous Content skill and references/playbook.md loaded above as an exacting editor.",
+    "",
+    "Choose the single strongest candidate for natural Chinese Dota QQ-group humor, then lightly repair it. Output only the final joke.",
+    "",
+    "Reject generic party/conference analogies, ordered lists, slogans, explanations, programmer jokes, “薛定谔” clichés, and anything that sounds like an essay.",
+    "Prefer a concrete Dota action or game object, natural player speech, and a turn the audience can get without explanation.",
+    "Previous user feedback says this was childish: “圈黑一看地图：这空间够对面五个人开派对。”",
+    "",
+    "Candidates:",
+    JSON.stringify(candidates),
+  ].join("\n");
+}
+
+async function requestCircleJokeCompletion(
+  system,
+  user,
+  { temperature, maxTokens, json = false },
+) {
+  if (!process.env.DEEPSEEK_API_KEY) {
+    throw new Error("DEEPSEEK_API_KEY is not configured");
+  }
+  const dispatcher = proxyUrl ? new ProxyAgent({ uri: proxyUrl }) : undefined;
+  try {
+    const response = await fetch(`${classifierBaseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: modelName,
+        thinking: { type: "disabled" },
+        temperature,
+        max_tokens: maxTokens,
+        ...(json ? { response_format: { type: "json_object" } } : {}),
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+      }),
+      ...(dispatcher ? { dispatcher } : {}),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      throw new Error(`circle joke model returned HTTP ${response.status}`);
+    }
+    const body = await response.json();
+    const content = body?.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || !content.trim()) {
+      throw new Error("circle joke model returned no content");
+    }
+    return content.trim();
+  } finally {
+    await dispatcher?.close();
+  }
+}
+
+function parseCircleJokeCandidates(raw) {
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    throw new Error("circle joke model returned no JSON object");
+  }
+  const parsed = JSON.parse(raw.slice(start, end + 1));
+  if (!Array.isArray(parsed.candidates)) {
+    throw new Error("circle joke model returned no candidates");
+  }
+  const candidates = parsed.candidates
+    .filter((item) => typeof item === "string")
+    .map(normalizeCircleJoke)
+    .filter(isUsableCircleJoke);
+  if (candidates.length === 0) {
+    throw new Error("circle joke model returned no usable candidates");
+  }
+  return [...new Set(candidates)].slice(0, 10);
+}
+
+function normalizeCircleJoke(value) {
+  return String(value)
+    .trim()
+    .replace(/^```(?:text|markdown)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .replace(/^(?:笑话|成品|版本[^：:]*)[：:]\s*/u, "")
+    .replace(/^["“「]([\s\S]*)["”」]$/u, "$1")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+function isUsableCircleJoke(value) {
+  const length = Array.from(value.replace(/\s/g, "")).length;
+  if (length < 8 || length > 180) return false;
+  return !/开派对|开大会|公共接口|薛定谔|素材核心|不同笑法候选|逐字稿|风险与待确认/u.test(
+    value,
+  );
+}
+
+async function generateCircleJokeWithSkill(material) {
+  const system = await loadCircleJokeSkillPrompt();
+  const draft = await requestCircleJokeCompletion(system, circleJokeTask(material), {
+    temperature: 1,
+    maxTokens: 1_400,
+    json: true,
+  });
+  const candidates = parseCircleJokeCandidates(draft);
+  const edited = await requestCircleJokeCompletion(
+    system,
+    circleJokeEditTask(candidates),
+    {
+      temperature: 0.3,
+      maxTokens: 260,
+    },
+  );
+  const finalJoke = normalizeCircleJoke(edited);
+  return isUsableCircleJoke(finalJoke) ? finalJoke : candidates[0];
 }
 
 async function buildCareerReport(accountId, exec, matchLimit) {

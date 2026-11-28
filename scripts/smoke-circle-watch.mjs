@@ -74,6 +74,7 @@ process.env.ALL_PROXY = "";
 let intentClassifierCalls = 0;
 let circleClassifierCalls = 0;
 let circleClassifierRequest;
+let circleJokeCalls = 0;
 const classifier = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -83,8 +84,11 @@ const classifier = createServer((request, response) => {
   request.on("end", () => {
     const requestBody = JSON.parse(body || "{}");
     const system = requestBody?.messages?.[0]?.content || "";
+    const jokeRequest = String(system).includes("Writing Humorous Content");
     const intentRequest = String(system).includes("圈榜");
-    if (intentRequest) {
+    if (jokeRequest) {
+      circleJokeCalls += 1;
+    } else if (intentRequest) {
       intentClassifierCalls += 1;
     } else {
       circleClassifierCalls += 1;
@@ -97,7 +101,18 @@ const classifier = createServer((request, response) => {
           {
             message: {
               content: JSON.stringify(
-                intentRequest
+                jokeRequest
+                  ? String(requestBody?.messages?.[1]?.content).includes(
+                      "Produce 8 genuinely different",
+                    )
+                    ? {
+                        candidates: [
+                          "圈哥一开大就买活，队友问他为什么不等人齐。圈哥：“我在给对面制造人数优势。”",
+                          "圈哥补刀不如辅助，队友问他在攒什么。圈哥：“攒一个解释。”",
+                        ],
+                      }
+                    : "圈哥一开大就买活，队友问他为什么不等人齐。圈哥：“我在给对面制造人数优势。”"
+                  : intentRequest
                   ? { in_scope: true }
                   : {
                       related: true,
@@ -403,10 +418,9 @@ try {
     },
   );
   assert.equal(joke.hasData, true);
-  assert.match(joke.material, /圈黑 Top \d+/);
-  assert.match(joke.material, /圈白 Top \d+/);
-  assert.match(joke.material, /只输出笑话成品/);
-  assert.doesNotMatch(joke.material, /\d+ 分/);
+  assert.match(joke.joke, /圈哥/);
+  assert.doesNotMatch(joke.joke, /圈黑 Top|圈白 Top|\d+ 分|素材核心/);
+  assert.equal(circleJokeCalls, 2);
   const reviewLink = await tools
     .get("dota_circle_review_link")
     .execute(

@@ -180,8 +180,13 @@ Top 20 版本首次启动时会读取同目录最新 `circle-watch.sqlite.pre-ag
 顺序发送。两条消息使用同群、同一缓存邀请链接，避免每个周期重复生成入口。
 
 圈哥笑话通过 `dota_circle_joke` 读取当前群的圈黑、圈白各最多 10 条言论，再由当前主
-Agent 生成 150–300 字的虚构 Dota 群聊段子。默认使用今年已有记录，也可以指定本周或
-本月。该功能只输出文本，不生成 PNG；素材和分值不会展示给群成员。
+Agent 原样输出。工具直接加载 MIT 许可的 `writing-humorous-content` 原版 skill 和完整
+playbook，由模型先生成多条不同机制的候选，再执行一次编辑选择；主 Agent 不重写成品。
+默认使用今年已有记录，也可以指定本周或本月。该功能只输出文本，不生成 PNG；素材、
+候选和分值不会展示给群成员。Skill 来源见
+[SOURCE.md](../dsh-plugin/skills/vendor/writing-humorous-content/SOURCE.md)。
+运行时继续使用 `deepseek-flash`，当前对应 DeepSeek-V4.1-Flash-1017；没有切换到版本更早的
+DeepSeek-V4-Pro-0813。
 
 ## 定时主动榜单
 

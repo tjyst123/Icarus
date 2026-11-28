@@ -14,7 +14,6 @@ import {
   isCircleRankingQuery,
   isCircleReviewQuery,
   parseCircleOpinion,
-  renderCircleJokeMaterial,
   renderCircleRankingMarkdown,
   renderCircleReviewPage,
   renderCircleReviewSaved,
@@ -748,11 +747,6 @@ test("limits both circle boards to ten and reports the most active speakers", ()
   assert.match(markdown, /圈黑：群友（12 条）/);
   assert.match(markdown, /圈白：群友（12 条）/);
 
-  const prompt = renderCircleJokeMaterial(material);
-  assert.match(prompt, /圈黑 Top 10/);
-  assert.match(prompt, /圈白 Top 10/);
-  assert.match(prompt, /150–300 字笑话/);
-  assert.doesNotMatch(prompt, /\d+ 分/);
 });
 
 test("stores top twenty while displaying top ten and counting every raw statement", async () => {
