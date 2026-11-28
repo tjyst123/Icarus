@@ -4,17 +4,25 @@ import { DatabaseSync } from "node:sqlite";
 import {
   CIRCLE_WATCH_CACHE_TTL_MS,
   CIRCLE_WATCH_DEFAULT_TIME_ZONE,
-  buildCircleBoards,
+  buildCircleBoardFromAggregates,
   circlePeriodBounds,
+  mergeCircleTopStatements,
+  normalizeCircleStatementContent,
   type CachedGroupMessage,
   type CircleBoardSnapshot,
   type CircleContextMessage,
   type CircleDeliveryRecord,
+  type CircleFrequencyEntry,
   type CircleOpinionRecord,
   type CircleRankingPeriod,
+  type CircleScoringAnchors,
   type CircleStance,
+  type CircleTopStatement,
   type PendingCircleAnalysis,
 } from "./circle-watch.js";
+
+const CIRCLE_RECENT_OPINION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const CIRCLE_AGGREGATE_MIGRATION_KEY = "circle_opinion_aggregates_v1";
 
 interface LegacyCacheEnvelope {
   version: 1;
@@ -29,6 +37,12 @@ interface LegacyPendingEnvelope {
 interface LegacyDeliveryEnvelope {
   version: 1;
   deliveries: Record<string, CircleDeliveryRecord>;
+}
+
+interface AggregateBucket {
+  scope: CircleRankingPeriod;
+  startAt: number;
+  endAt: number;
 }
 
 export interface SqliteCircleWatchStoreOptions {
@@ -147,56 +161,95 @@ export class CircleWatchStore {
       .reverse();
   }
 
-  async recordOpinion(record: CircleOpinionRecord): Promise<void> {
+  async recordOpinion(record: CircleOpinionRecord): Promise<boolean> {
     await this.ready();
-    this.requireDatabase()
-      .prepare(
-        `INSERT INTO circle_opinions
-          (message_id, group_key, sender_id, sender_name, content, context_json,
-           stance, score, reason, message_at, analyzed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(message_id) DO UPDATE SET
-           group_key = excluded.group_key,
-           sender_id = excluded.sender_id,
-           sender_name = excluded.sender_name,
-           content = excluded.content,
-           context_json = excluded.context_json,
-           stance = excluded.stance,
-           score = excluded.score,
-           reason = excluded.reason,
-           message_at = excluded.message_at,
-           analyzed_at = excluded.analyzed_at`,
-      )
-      .run(
-        record.messageId,
-        record.groupKey,
-        record.senderId,
-        record.senderName,
-        record.content,
-        JSON.stringify(record.context),
-        record.stance,
-        record.score,
-        record.reason,
-        record.messageAt ?? Date.parse(record.analyzedAt),
-        record.analyzedAt,
+    const db = this.requireDatabase();
+    const recordedAt = this.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const inserted = Number(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO circle_recent_opinions
+              (message_id, recorded_at)
+             VALUES (?, ?)`,
+          )
+          .run(record.messageId, recordedAt).changes,
       );
+      if (inserted === 0) {
+        db.exec("COMMIT");
+        return false;
+      }
+
+      if (
+        (record.stance === "black" || record.stance === "white") &&
+        record.score !== 0
+      ) {
+        for (const bucket of circleAggregateBuckets(
+          record.messageAt ?? Date.parse(record.analyzedAt),
+        )) {
+          applyOpinionToAggregates(db, bucket, record, recordedAt);
+        }
+      }
+      db.exec("COMMIT");
+      this.prune(recordedAt);
+      return true;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async hasOpinion(messageId: string): Promise<boolean> {
     await this.ready();
+    this.prune(this.now());
     return Boolean(
       this.requireDatabase()
-        .prepare("SELECT 1 FROM circle_opinions WHERE message_id = ?")
+        .prepare(
+          "SELECT 1 FROM circle_recent_opinions WHERE message_id = ?",
+        )
         .get(messageId),
     );
   }
 
-  async getOpinion(messageId: string): Promise<CircleOpinionRecord | undefined> {
+  async getScoringAnchors(
+    groupKey?: string,
+    limit = 10,
+  ): Promise<CircleScoringAnchors> {
     await this.ready();
-    const row = this.requireDatabase()
-      .prepare("SELECT * FROM circle_opinions WHERE message_id = ?")
-      .get(messageId);
-    return row ? opinionFromRow(row) : undefined;
+    const db = this.requireDatabase();
+    const rows = groupKey
+      ? db
+          .prepare(
+            `SELECT stance, entries_json
+               FROM circle_period_boards
+              WHERE group_key = ?
+                AND scope = 'all'
+                AND period_start = 0`,
+          )
+          .all(groupKey)
+      : db
+          .prepare(
+            `SELECT stance, entries_json
+               FROM circle_period_boards
+              WHERE scope = 'all'
+                AND period_start = 0`,
+          )
+          .all();
+    const statements: Record<"black" | "white", CircleTopStatement[]> = {
+      black: [],
+      white: [],
+    };
+    for (const row of rows) {
+      const stance = String(row.stance);
+      if (stance !== "black" && stance !== "white") continue;
+      statements[stance].push(...parseTopStatements(row.entries_json));
+    }
+    const count = Math.min(10, Math.max(1, Math.trunc(limit)));
+    return {
+      white: collapseTopStatements(statements.white, "white").slice(0, count),
+      black: collapseTopStatements(statements.black, "black").slice(0, count),
+    };
   }
 
   async putPending(item: PendingCircleAnalysis): Promise<void> {
@@ -249,17 +302,6 @@ export class CircleWatchStore {
       .run(messageId);
   }
 
-  async listOpinions(): Promise<CircleOpinionRecord[]> {
-    await this.ready();
-    return this.requireDatabase()
-      .prepare(
-        `SELECT * FROM circle_opinions
-          ORDER BY message_at ASC, analyzed_at ASC`,
-      )
-      .all()
-      .map(opinionFromRow);
-  }
-
   async listCachedMessages(): Promise<CachedGroupMessage[]> {
     await this.ready();
     const db = this.requireDatabase();
@@ -282,32 +324,61 @@ export class CircleWatchStore {
     await this.ready();
     const bounds = circlePeriodBounds(period, referenceNow, timeZone);
     const db = this.requireDatabase();
-    const rows = groupKey
+    const boardRows = groupKey
       ? db
           .prepare(
-            `SELECT * FROM circle_opinions
+            `SELECT stance, entries_json
+               FROM circle_period_boards
               WHERE group_key = ?
-                AND message_at >= ?
-                AND message_at < ?
-                AND stance IN ('white', 'black')
-              ORDER BY message_at ASC`,
+                AND scope = ?
+                AND period_start = ?`,
           )
-          .all(groupKey, bounds.startAt, bounds.endAt)
+          .all(groupKey, period, bounds.startAt)
       : db
           .prepare(
-            `SELECT * FROM circle_opinions
-              WHERE message_at >= ?
-                AND message_at < ?
-                AND stance IN ('white', 'black')
-              ORDER BY message_at ASC`,
+            `SELECT stance, entries_json
+               FROM circle_period_boards
+              WHERE scope = ?
+                AND period_start = ?`,
           )
-          .all(bounds.startAt, bounds.endAt);
-    return buildCircleBoards(
-      rows.map(opinionFromRow),
+          .all(period, bounds.startAt);
+    const speakerRows = groupKey
+      ? db
+          .prepare(
+            `SELECT stance, sender_id, sender_name, statement_count, last_at
+               FROM circle_period_speakers
+              WHERE group_key = ?
+                AND scope = ?
+                AND period_start = ?`,
+          )
+          .all(groupKey, period, bounds.startAt)
+      : db
+          .prepare(
+            `SELECT stance, sender_id, sender_name, statement_count, last_at
+               FROM circle_period_speakers
+              WHERE scope = ?
+                AND period_start = ?`,
+          )
+          .all(period, bounds.startAt);
+
+    const statements: Record<"black" | "white", CircleTopStatement[]> = {
+      black: [],
+      white: [],
+    };
+    for (const row of boardRows) {
+      const stance = String(row.stance);
+      if (stance !== "black" && stance !== "white") continue;
+      statements[stance].push(...parseTopStatements(row.entries_json));
+    }
+    const speakers = aggregateFrequencyRows(speakerRows);
+    return buildCircleBoardFromAggregates(
       period,
       referenceNow,
       timeZone,
-      groupKey,
+      collapseTopStatements(statements.white, "white"),
+      collapseTopStatements(statements.black, "black"),
+      speakers.white,
+      speakers.black,
     );
   }
 
@@ -382,8 +453,38 @@ export class CircleWatchStore {
         message_at INTEGER NOT NULL,
         analyzed_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_circle_opinions_board
-        ON circle_opinions(group_key, message_at, stance, score);
+      CREATE TABLE IF NOT EXISTS circle_period_boards (
+        group_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        period_start INTEGER NOT NULL,
+        stance TEXT NOT NULL,
+        entries_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(group_key, scope, period_start, stance)
+      );
+      CREATE INDEX IF NOT EXISTS idx_circle_period_boards_lookup
+        ON circle_period_boards(scope, period_start, group_key, stance);
+      CREATE TABLE IF NOT EXISTS circle_period_speakers (
+        group_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        period_start INTEGER NOT NULL,
+        stance TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        statement_count INTEGER NOT NULL,
+        last_at INTEGER NOT NULL,
+        PRIMARY KEY(group_key, scope, period_start, stance, sender_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_circle_period_speakers_rank
+        ON circle_period_speakers(
+          scope, period_start, group_key, stance, statement_count DESC, last_at DESC
+        );
+      CREATE TABLE IF NOT EXISTS circle_recent_opinions (
+        message_id TEXT PRIMARY KEY,
+        recorded_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_circle_recent_opinions_time
+        ON circle_recent_opinions(recorded_at);
       CREATE TABLE IF NOT EXISTS pending_analysis (
         message_id TEXT PRIMARY KEY,
         message_json TEXT NOT NULL,
@@ -408,6 +509,7 @@ export class CircleWatchStore {
       );
     `);
     await this.migrateLegacyFiles();
+    await this.migrateRawOpinions();
     this.prune(this.now());
   }
 
@@ -466,24 +568,7 @@ export class CircleWatchStore {
         );
       }
       for (const opinion of opinions) {
-        db.prepare(
-          `INSERT OR IGNORE INTO circle_opinions
-            (message_id, group_key, sender_id, sender_name, content,
-             context_json, stance, score, reason, message_at, analyzed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          opinion.messageId,
-          opinion.groupKey,
-          opinion.senderId,
-          opinion.senderName,
-          opinion.content,
-          JSON.stringify(opinion.context),
-          opinion.stance,
-          opinion.score,
-          opinion.reason,
-          opinion.messageAt ?? Date.parse(opinion.analyzedAt),
-          opinion.analyzedAt,
-        );
+        insertLegacyOpinion(db, opinion);
       }
       for (const item of pending?.items || []) {
         if (!isPending(item)) continue;
@@ -543,17 +628,274 @@ export class CircleWatchStore {
     }
   }
 
+  private async migrateRawOpinions(): Promise<void> {
+    const db = this.requireDatabase();
+    const migrated = db
+      .prepare("SELECT value FROM metadata WHERE key = ?")
+      .get(CIRCLE_AGGREGATE_MIGRATION_KEY);
+    if (migrated) {
+      db.exec("DROP TABLE IF EXISTS circle_opinions");
+      return;
+    }
+    const rows = db
+      .prepare(
+        `SELECT * FROM circle_opinions
+          ORDER BY message_at ASC, message_id ASC`,
+      )
+      .all()
+      .map(opinionFromRow);
+    let backupPath: string | undefined;
+    if (rows.length > 0) {
+      backupPath = join(
+        this.directory,
+        `circle-watch.sqlite.pre-aggregate-${new Date(this.now())
+          .toISOString()
+          .replaceAll(":", "-")}`,
+      );
+      db.exec(
+        `VACUUM INTO '${backupPath.replaceAll("'", "''")}'`,
+      );
+    }
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        DELETE FROM circle_period_boards;
+        DELETE FROM circle_period_speakers;
+        DELETE FROM circle_recent_opinions;
+      `);
+      const migratedAt = this.now();
+      for (const opinion of rows) {
+        if (
+          (opinion.stance !== "black" && opinion.stance !== "white") ||
+          opinion.score === 0
+        ) {
+          continue;
+        }
+        for (const bucket of circleAggregateBuckets(
+          opinion.messageAt ?? Date.parse(opinion.analyzedAt),
+        )) {
+          applyOpinionToAggregates(db, bucket, opinion, migratedAt);
+        }
+      }
+      db.prepare(
+        "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+      ).run(
+        CIRCLE_AGGREGATE_MIGRATION_KEY,
+        JSON.stringify({
+          migratedAt: new Date(migratedAt).toISOString(),
+          sourceRows: rows.length,
+          ...(backupPath ? { backupPath } : {}),
+        }),
+      );
+      db.exec("DROP TABLE circle_opinions");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    db.exec("VACUUM");
+  }
+
   private prune(now: number): void {
     if (!this.database) return;
     this.database
       .prepare("DELETE FROM message_cache WHERE received_at < ?")
       .run(now - this.ttlMs);
+    this.database
+      .prepare("DELETE FROM circle_recent_opinions WHERE recorded_at < ?")
+      .run(now - CIRCLE_RECENT_OPINION_RETENTION_MS);
   }
 
   private requireDatabase(): DatabaseSync {
     if (!this.database) throw new Error("circle watch database not initialized");
     return this.database;
   }
+}
+
+function applyOpinionToAggregates(
+  db: DatabaseSync,
+  bucket: AggregateBucket,
+  opinion: CircleOpinionRecord,
+  updatedAt: number,
+): void {
+  const messageAt = opinion.messageAt ?? Date.parse(opinion.analyzedAt);
+  db.prepare(
+    `INSERT INTO circle_period_speakers
+      (group_key, scope, period_start, stance, sender_id, sender_name,
+       statement_count, last_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(group_key, scope, period_start, stance, sender_id)
+     DO UPDATE SET
+       sender_name = CASE
+         WHEN excluded.last_at >= circle_period_speakers.last_at
+         THEN excluded.sender_name
+         ELSE circle_period_speakers.sender_name
+       END,
+       statement_count = circle_period_speakers.statement_count + 1,
+       last_at = MAX(circle_period_speakers.last_at, excluded.last_at)`,
+  ).run(
+    opinion.groupKey,
+    bucket.scope,
+    bucket.startAt,
+    opinion.stance,
+    opinion.senderId,
+    opinion.senderName,
+    messageAt,
+  );
+
+  const current = db
+    .prepare(
+      `SELECT entries_json
+         FROM circle_period_boards
+        WHERE group_key = ?
+          AND scope = ?
+          AND period_start = ?
+          AND stance = ?`,
+    )
+    .get(opinion.groupKey, bucket.scope, bucket.startAt, opinion.stance);
+  const entries = parseTopStatements(current?.entries_json);
+  const merged = mergeCircleTopStatements(entries, opinion, 10);
+  if (
+    current &&
+    JSON.stringify(entries) === JSON.stringify(merged)
+  ) {
+    return;
+  }
+  db.prepare(
+    `INSERT INTO circle_period_boards
+      (group_key, scope, period_start, stance, entries_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(group_key, scope, period_start, stance)
+     DO UPDATE SET
+       entries_json = excluded.entries_json,
+       updated_at = excluded.updated_at`,
+  ).run(
+    opinion.groupKey,
+    bucket.scope,
+    bucket.startAt,
+    opinion.stance,
+    JSON.stringify(merged),
+    updatedAt,
+  );
+}
+
+function circleAggregateBuckets(timestamp: number): AggregateBucket[] {
+  return (["week", "month", "year", "all"] as const).map((scope) => ({
+    scope,
+    ...circlePeriodBounds(scope, timestamp),
+  }));
+}
+
+function parseTopStatements(raw: unknown): CircleTopStatement[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isTopStatement).slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+function isTopStatement(value: unknown): value is CircleTopStatement {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Partial<CircleTopStatement>;
+  return (
+    typeof item.messageId === "string" &&
+    typeof item.senderId === "string" &&
+    typeof item.senderName === "string" &&
+    typeof item.content === "string" &&
+    typeof item.score === "number" &&
+    typeof item.messageAt === "number"
+  );
+}
+
+function aggregateFrequencyRows(
+  rows: Record<string, unknown>[],
+): Record<"black" | "white", CircleFrequencyEntry[]> {
+  const speakers: Record<"black" | "white", Map<string, CircleFrequencyEntry>> =
+    {
+      black: new Map(),
+      white: new Map(),
+    };
+  for (const row of rows) {
+    const stance = String(row.stance);
+    if (stance !== "black" && stance !== "white") continue;
+    const senderId = String(row.sender_id);
+    const lastAt = Number(row.last_at);
+    const existing = speakers[stance].get(senderId);
+    if (existing) {
+      existing.count += Number(row.statement_count);
+      if (lastAt >= existing.lastAt) {
+        existing.senderName = String(row.sender_name);
+        existing.lastAt = lastAt;
+      }
+    } else {
+      speakers[stance].set(senderId, {
+        senderId,
+        senderName: String(row.sender_name),
+        count: Number(row.statement_count),
+        lastAt,
+      });
+    }
+  }
+  return {
+    black: [...speakers.black.values()],
+    white: [...speakers.white.values()],
+  };
+}
+
+function collapseTopStatements(
+  entries: CircleTopStatement[],
+  stance: "black" | "white",
+): CircleTopStatement[] {
+  const sorted = [...entries].sort(
+    (left, right) =>
+      left.messageAt - right.messageAt ||
+      left.messageId.localeCompare(right.messageId, "en"),
+  );
+  const seen = new Set<string>();
+  const unique: CircleTopStatement[] = [];
+  for (const entry of sorted) {
+    const key = normalizeCircleStatementContent(entry.content);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(entry);
+  }
+  return unique.sort((left, right) =>
+    stance === "white"
+      ? right.score - left.score ||
+        right.messageAt - left.messageAt ||
+        left.messageId.localeCompare(right.messageId, "en")
+      : left.score - right.score ||
+        right.messageAt - left.messageAt ||
+        left.messageId.localeCompare(right.messageId, "en"),
+  );
+}
+
+function insertLegacyOpinion(
+  db: DatabaseSync,
+  opinion: CircleOpinionRecord,
+): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO circle_opinions
+      (message_id, group_key, sender_id, sender_name, content,
+       context_json, stance, score, reason, message_at, analyzed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    opinion.messageId,
+    opinion.groupKey,
+    opinion.senderId,
+    opinion.senderName,
+    opinion.content,
+    JSON.stringify(opinion.context),
+    opinion.stance,
+    opinion.score,
+    opinion.reason,
+    opinion.messageAt ?? Date.parse(opinion.analyzedAt),
+    opinion.analyzedAt,
+  );
 }
 
 function selectMessage(

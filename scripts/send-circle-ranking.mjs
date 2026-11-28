@@ -22,8 +22,8 @@ const prefsPaths = [
 ].filter(Boolean);
 
 const periodArgument = readArgument("--period") || "auto";
-if (!["auto", "week", "month", "year"].includes(periodArgument)) {
-  throw new Error("--period must be auto, week, month, or year");
+if (!["auto", "week", "month", "year", "all"].includes(periodArgument)) {
+  throw new Error("--period must be auto, week, month, year, or all");
 }
 const dryRun = process.argv.includes("--dry-run");
 const previous = process.argv.includes("--previous");
@@ -98,7 +98,8 @@ for (const group of groups) {
       results.push({ period, deliveryKey, skipped: "already-sent" });
       continue;
     }
-    const shouldUsePrevious = periodArgument === "auto" || previous;
+    const shouldUsePrevious =
+      periodArgument === "auto" || (previous && period !== "all");
     const referenceNow = shouldUsePrevious
       ? previousPeriodReference(period, now)
       : now;

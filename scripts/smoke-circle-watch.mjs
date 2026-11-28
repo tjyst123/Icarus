@@ -72,6 +72,7 @@ process.env.HTTP_PROXY = "";
 process.env.ALL_PROXY = "";
 let intentClassifierCalls = 0;
 let circleClassifierCalls = 0;
+let circleClassifierRequest;
 const classifier = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -79,10 +80,15 @@ const classifier = createServer((request, response) => {
     body += chunk;
   });
   request.on("end", () => {
-    const system = JSON.parse(body || "{}")?.messages?.[0]?.content || "";
+    const requestBody = JSON.parse(body || "{}");
+    const system = requestBody?.messages?.[0]?.content || "";
     const intentRequest = String(system).includes("圈榜");
-    if (intentRequest) intentClassifierCalls += 1;
-    else circleClassifierCalls += 1;
+    if (intentRequest) {
+      intentClassifierCalls += 1;
+    } else {
+      circleClassifierCalls += 1;
+      circleClassifierRequest = requestBody;
+    }
     response.writeHead(200, { "content-type": "application/json" });
     response.end(
       JSON.stringify({
@@ -270,15 +276,35 @@ try {
   assert.equal(cachedMessages.length, 2);
   assert.equal(cachedMessages[0]?.groupKey, "smoke-group-stable");
   assert.equal(cachedMessages[0]?.sentAt, now);
-  let opinion;
+  let aggregateBoard;
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    opinion = await verifyStore.getOpinion("qq:chat-2");
-    if (opinion) break;
+    aggregateBoard = await verifyStore.board(
+      "week",
+      "smoke-group-stable",
+    );
+    if (aggregateBoard.blackCount >= 5) break;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.equal(opinion?.stance, "black");
-  assert.equal(opinion?.score, -72);
+  assert.equal(aggregateBoard.blackCount, 5);
+  assert.equal(aggregateBoard.black.length, 4);
   assert.equal(await verifyStore.listPending().then((items) => items.length), 0);
+  assert.match(
+    String(circleClassifierRequest?.messages?.[0]?.content),
+    /总榜 Top 10/,
+  );
+  const anchorPayload = JSON.parse(
+    String(circleClassifierRequest?.messages?.[1]?.content),
+  );
+  assert.equal(anchorPayload.scoring_anchors.white.length, 3);
+  assert.equal(anchorPayload.scoring_anchors.black.length, 3);
+  assert.equal(
+    anchorPayload.scoring_anchors.white.some((anchor) => anchor.score === 92),
+    true,
+  );
+  assert.equal(
+    anchorPayload.scoring_anchors.black.some((anchor) => anchor.score === -96),
+    true,
+  );
   const result = await tools.get("dota_circle_rankings").execute(
     { period: "week" },
     {
@@ -287,11 +313,24 @@ try {
     },
   );
   assert.match(result.markdown, /# 圈周榜/);
-  assert.match(result.markdown, /去重后：圈黑 4 条 · 圈白 3 条/);
+  assert.match(result.markdown, /周期内：圈黑 5 条 · 圈白 4 条 · 7 人参与/);
   assert.doesNotMatch(result.markdown, /复读白|复读黑/);
   assert.match(result.markdown, /圈黑：老黑（2 条）/);
   assert.match(result.markdown, /圈白：阿白（2 条）/);
   assert.equal((await readFile(result.path)).subarray(1, 4).toString("ascii"), "PNG");
+  const allTime = await tools.get("dota_circle_rankings").execute(
+    { period: "all" },
+    {
+      agent: { session: { header: { id: "smoke-session" } } },
+      concludeTurn() {},
+    },
+  );
+  assert.equal(allTime.title, "圈总榜");
+  assert.match(allTime.markdown, /全部历史/);
+  assert.equal(
+    (await readFile(allTime.path)).subarray(1, 4).toString("ascii"),
+    "PNG",
+  );
   const previousWeek = await tools.get("dota_circle_rankings").execute(
     { period: "week", period_offset: "previous" },
     {

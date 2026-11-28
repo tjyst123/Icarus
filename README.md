@@ -125,6 +125,7 @@ OpenDota 联调可通过 `OPENDOTA_PROXY_URL`、`HTTPS_PROXY` 或 `HTTP_PROXY` �
 @机器人 分析账号 163266648 最近表现和整体水平
 @机器人 看看本周的圈黑榜和圈白榜
 @机器人 生成本月圈子榜
+@机器人 看看全部历史圈总榜
 @机器人 根据本周圈黑圈白 Top 10 来个圈哥笑话
 ```
 
@@ -155,12 +156,17 @@ QQ 官方群事件返回成员 OpenID，不是数字 QQ 号。
 
 数据来自 OpenDota。OpenDota 是社区服务，原始数据来自 Valve WebAPI 并包含回放解析结果，不等同于 Valve 官方 SLA。输出会标记缓存时间和解析状态。
 
-群消息、圈哥言论、重试队列和主动发送状态统一保存在
+群消息、周期聚合、重试队列和主动发送状态统一保存在
 `data/circle-watch/circle-watch.sqlite`，启用 WAL 模式。普通消息在 30 秒后失效。
 缓存按稳定 `group_openid` 隔离；DSH Session 重置后仍会归入同一个群。
-分数仍用于内部排序，但不再在榜单中展示；每条记录显示用户、原文和发送时间。
+周、月、年和全部历史分别维护圈黑/圈白 Top 10 动态结构及每个发送者的原始发言频次。
+榜单正文只在周期内保留去重后的 Top 10，不长期保存全部言论正文；发言频次不去重，
+也不受 Top 10 限制。分数仍用于内部排序，但不在榜单中展示。
+新言论评分时会读取当前群圈黑、圈白总榜各 Top 10 的正文和分数作为强度锚点，
+用于减少短句、上下文和群聊语气造成的分数漂移；锚点不会展示给群成员。
 旧版 `message-cache.json`、`circle-opinions.jsonl` 等文件会在首次启动时自动迁移为
-带 `.migrated-*` 后缀的备份，不再作为运行时数据源。
+带 `.migrated-*` 后缀的备份，不再作为运行时数据源。旧 SQLite 全文表会在首启迁移前
+生成 `circle-watch.sqlite.pre-aggregate-*` 备份，回放聚合后移除并执行 `VACUUM`。
 
 QQ 官方 v2 群事件目前只公开 `GROUP_MESSAGE_CREATE` 和 `GROUP_AT_MESSAGE_CREATE`，
 没有群消息撤回通知。本功能不处理撤回。
