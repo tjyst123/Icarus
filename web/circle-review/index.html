@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#090d16">
+    <title>圈评 · 人工评审</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="ambient ambient-one"></div>
+    <div class="ambient ambient-two"></div>
+
+    <main id="app" class="shell" hidden>
+      <header class="topbar">
+        <a class="brand" href="/review" aria-label="圈评首页">
+          <span class="brand-mark">圈</span>
+          <span>
+            <strong>圈评</strong>
+            <small>Circle Review</small>
+          </span>
+        </a>
+        <div class="identity-chip">
+          <span class="live-dot"></span>
+          <span id="reviewer-label">匿名评审员</span>
+        </div>
+      </header>
+
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">HUMAN IN THE LOOP</p>
+          <h1>把圈黑圈白<br><span>评得更准。</span></h1>
+          <p class="hero-note">
+            浏览本周留存言论，按与圈哥的相关方向和强度评分。多人评分自动取平均，
+            没有人工分时继续使用 Agent 分数。
+          </p>
+          <button id="start-queue" class="primary-action" type="button">
+            开始逐条评审
+            <span aria-hidden="true">→</span>
+          </button>
+        </div>
+        <div class="hero-panel">
+          <div class="hero-panel-label">SCORING SCALE</div>
+          <div class="scale-track">
+            <div class="scale-black">
+              <strong>-100</strong>
+              <span>强圈黑</span>
+            </div>
+            <div class="scale-neutral">
+              <strong>0</strong>
+              <span>中立</span>
+            </div>
+            <div class="scale-white">
+              <strong>+100</strong>
+              <span>强圈白</span>
+            </div>
+          </div>
+          <p>每次提交只覆盖你自己的上一票，不会重复计权。</p>
+        </div>
+      </section>
+
+      <section class="stats-grid" aria-label="评审概览">
+        <article class="stat-card">
+          <span>当前周期</span>
+          <strong id="stat-period">本周</strong>
+        </article>
+        <article class="stat-card">
+          <span>留存记录</span>
+          <strong id="stat-total">0</strong>
+        </article>
+        <article class="stat-card">
+          <span>我已评审</span>
+          <strong id="stat-reviewed">0</strong>
+        </article>
+        <article class="stat-card">
+          <span>待评审</span>
+          <strong id="stat-pending">0</strong>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <div class="controls">
+          <div class="control-row">
+            <div class="segmented" id="period-control" aria-label="评审周期">
+              <button class="active" data-period="week" type="button">本周</button>
+              <button data-period="month" type="button">本月</button>
+              <button data-period="year" type="button">今年</button>
+              <button data-period="all" type="button">全部</button>
+            </div>
+            <button id="previous-period" class="ghost-button" type="button">
+              上一周期
+            </button>
+          </div>
+          <div class="control-row secondary-controls">
+            <div class="segmented compact" id="stance-control" aria-label="言论分类">
+              <button class="active" data-stance="all" type="button">全部</button>
+              <button data-stance="black" type="button">圈黑</button>
+              <button data-stance="white" type="button">圈白</button>
+              <button data-stance="neutral" type="button">中立</button>
+            </div>
+            <label class="search-field">
+              <span class="sr-only">搜索原文或群友</span>
+              <input id="search-input" type="search" placeholder="搜索原文或群友">
+            </label>
+            <label class="switch-label">
+              <input id="unrated-only" type="checkbox">
+              <span>只看未评</span>
+            </label>
+            <select id="sort-select" aria-label="排序方式">
+              <option value="agent">Agent 分排序</option>
+              <option value="actual">实际分排序</option>
+              <option value="latest">最新发言</option>
+              <option value="unrated">待评优先</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">REVIEW QUEUE</p>
+            <h2 id="list-title">全部留存言论</h2>
+          </div>
+          <p id="list-meta">正在读取评审数据</p>
+        </div>
+
+        <div id="loading-state" class="state-panel">
+          <span class="loading-line"></span>
+          <p>正在整理本期记录…</p>
+        </div>
+        <div id="empty-state" class="state-panel" hidden>
+          <strong>当前筛选没有记录</strong>
+          <p>切换周期、分类或取消“只看未评”。</p>
+        </div>
+        <div id="error-state" class="state-panel error-state" hidden>
+          <strong>评审数据加载失败</strong>
+          <p id="error-message">请刷新页面后重试。</p>
+          <button id="retry-button" class="ghost-button" type="button">重新加载</button>
+        </div>
+        <div id="review-grid" class="review-grid"></div>
+      </section>
+
+      <footer class="footer">
+        <p id="privacy-note">评分匿名保存，仅用于计算记录的实际分数。</p>
+        <p>PUBLIC RANKING · TOP 10</p>
+      </footer>
+    </main>
+
+    <section id="access-state" class="access-shell" hidden>
+      <div class="access-card">
+        <span class="brand-mark large">圈</span>
+        <p class="eyebrow">PRIVATE REVIEW LINK</p>
+        <h1>请从群内评审链接进入</h1>
+        <p id="access-help">当前页面没有有效的评审会话。请打开群管理员发送的专属评审链接。</p>
+        <form id="join-form" class="join-form" hidden>
+          <label for="nickname-input">设置你的评审昵称</label>
+          <div class="join-row">
+            <input id="nickname-input" name="nickname" type="text" minlength="2" maxlength="20" autocomplete="nickname" placeholder="例如：刀塔老陈" required>
+            <button class="primary-action" type="submit">进入评审</button>
+          </div>
+          <p id="join-error" class="form-error" hidden></p>
+          <small>昵称用于区分同一群内的评审身份，同一昵称不能重复使用。</small>
+        </form>
+      </div>
+    </section>
+
+    <div id="queue-modal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-queue></div>
+      <section class="queue-card" role="dialog" aria-modal="true" aria-labelledby="queue-title">
+        <header class="queue-header">
+          <div>
+            <p class="eyebrow">FOCUS MODE</p>
+            <h2 id="queue-title">逐条评审</h2>
+          </div>
+          <button class="icon-button" type="button" data-close-queue aria-label="关闭">×</button>
+        </header>
+        <div class="queue-progress">
+          <span id="queue-position">0 / 0</span>
+          <div class="progress-track"><span id="queue-progress-bar"></span></div>
+        </div>
+        <div id="queue-content"></div>
+        <div id="queue-empty" class="queue-empty" hidden>
+          <strong>这一组已经评审完成</strong>
+          <p>关闭窗口后可以切换筛选条件继续。</p>
+        </div>
+        <div class="queue-footer">
+          <p>快捷键：1–7 选择分值，Enter 保存并继续</p>
+          <button id="queue-save" class="primary-action" type="button">
+            保存并下一条
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

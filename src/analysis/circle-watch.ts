@@ -1,8 +1,14 @@
 
+import { createHash } from "node:crypto";
+
 export const CIRCLE_WATCH_CACHE_TTL_MS = 30 * 1000;
 export const CIRCLE_WATCH_DEFAULT_TIME_ZONE = "Asia/Shanghai";
+export const CIRCLE_BOARD_STORAGE_LIMIT = 20;
+export const CIRCLE_BOARD_DISPLAY_LIMIT = 10;
+export const CIRCLE_REVIEW_PAGE_SIZE = 8;
 
 export type CircleStance = "black" | "white" | "neutral" | "unrelated";
+export type CircleBoardStance = "black" | "white" | "neutral";
 export type CircleRankingPeriod = "week" | "month" | "year" | "all";
 
 export interface CachedGroupMessage {
@@ -70,8 +76,13 @@ export interface CircleTopStatement {
   senderId: string;
   senderName: string;
   content: string;
+  stance: CircleStance;
+  agentScore: number;
   score: number;
+  reason: string;
   messageAt: number;
+  manualCount?: number;
+  manualAverage?: number;
 }
 
 export interface CircleScoringAnchors {
@@ -86,11 +97,30 @@ export interface CircleBoardSnapshot {
   endAt: number;
   white: CircleStatementEntry[];
   black: CircleStatementEntry[];
+  neutral: CircleStatementEntry[];
   whiteTopSpeaker: CircleSpeakerEntry | undefined;
   blackTopSpeaker: CircleSpeakerEntry | undefined;
   whiteCount: number;
   blackCount: number;
+  neutralCount: number;
   participants: number;
+}
+
+export interface CircleReviewEntry extends CircleTopStatement {
+  reviewCode: string;
+  boardStance: CircleBoardStance;
+}
+
+export interface CircleReviewPage {
+  period: CircleRankingPeriod;
+  startAt: number;
+  endAt: number;
+  stance: CircleBoardStance | "all";
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  entries: CircleReviewEntry[];
 }
 
 export interface CircleJokeMaterial {
@@ -116,6 +146,19 @@ export function circleBoardTitle(period: CircleRankingPeriod): string {
   return "圈周榜";
 }
 
+export function circleReviewCode(messageId: string): string {
+  return createHash("sha256")
+    .update(messageId)
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+}
+
+export function circleBoardStance(stance: CircleStance): CircleBoardStance {
+  if (stance === "black" || stance === "white") return stance;
+  return "neutral";
+}
+
 export function hasCircleKeyword(text: string): boolean {
   return text.includes("圈") || text.includes("⭕");
 }
@@ -127,6 +170,10 @@ export function isCircleRankingQuery(text: string): boolean {
       text,
     )
   );
+}
+
+export function isCircleReviewQuery(text: string): boolean {
+  return /圈评|圈榜人工评审|人工评审|评审网页|评分网页/i.test(text);
 }
 
 export function signedCircleScore(
@@ -217,14 +264,22 @@ export function buildCircleBoards(
   const blackOpinions = selected.filter(
     (opinion) => opinion.stance === "black" && opinion.score !== 0,
   );
+  const neutralOpinions = selected.filter(
+    (opinion) =>
+      opinion.stance === "neutral" || opinion.stance === "unrelated",
+  );
   const white = selectStatements(
     deduplicateStatements(whiteOpinions),
     "white",
-  ).slice(0, 10);
+  ).slice(0, CIRCLE_BOARD_DISPLAY_LIMIT);
   const black = selectStatements(
     deduplicateStatements(blackOpinions),
     "black",
-  ).slice(0, 10);
+  ).slice(0, CIRCLE_BOARD_DISPLAY_LIMIT);
+  const neutral = selectStatements(
+    deduplicateStatements(neutralOpinions),
+    "neutral",
+  ).slice(0, CIRCLE_BOARD_DISPLAY_LIMIT);
   const participants = new Set([
     ...whiteOpinions.map((opinion) => opinion.senderId),
     ...blackOpinions.map((opinion) => opinion.senderId),
@@ -235,10 +290,12 @@ export function buildCircleBoards(
     ...bounds,
     white,
     black,
+    neutral,
     whiteTopSpeaker: selectTopSpeaker(whiteOpinions),
     blackTopSpeaker: selectTopSpeaker(blackOpinions),
     whiteCount: whiteOpinions.length,
     blackCount: blackOpinions.length,
+    neutralCount: neutralOpinions.length,
     participants,
   };
 }
@@ -330,6 +387,60 @@ export function renderCircleJokeMaterial(
   ].join("\n");
 }
 
+export function renderCircleReviewPage(page: CircleReviewPage): string {
+  const periodName = circleBoardTitle(page.period);
+  const stanceName =
+    page.stance === "all"
+      ? "全部留存"
+      : page.stance === "black"
+        ? "圈黑"
+        : page.stance === "white"
+          ? "圈白"
+          : "中立及无关";
+  const lines = [
+    `# ${periodName}人工评审`,
+    "",
+    `范围：${stanceName} · 第 ${page.page}/${page.totalPages} 页 · 共 ${page.total} 条留存记录`,
+    `窗口：${formatInstant(page.startAt)} 至 ${formatInstant(page.endAt)}`,
+    "",
+  ];
+  if (page.entries.length === 0) {
+    lines.push("本页暂无留存记录。");
+  } else {
+    for (const entry of page.entries) {
+      const manual =
+        entry.manualCount && entry.manualCount > 0
+          ? ` · 人工 ${entry.manualCount} 票均 ${formatScore(entry.manualAverage ?? entry.score)}`
+          : " · 暂无人工分";
+      lines.push(
+        `**${entry.reviewCode}** · ${stanceLabel(entry.stance)} · Agent ${formatScore(entry.agentScore)} · 实际 ${formatScore(entry.score)}${manual}`,
+        `> ${clipReviewContent(entry.content)}`,
+        `> Agent判断：${clipReviewContent(entry.reason || "未保留判断理由")} · ${entry.senderName} · ${formatInstant(entry.messageAt)}`,
+        "",
+      );
+    }
+  }
+  lines.push(
+    "评分范围 -100 到 100；圈白用正分，圈黑用负分，中立和无关可按与圈哥的相关程度打分。",
+    "提交：`@机器人 给 <编号> 打 <分数> 分`。同一人再次提交会覆盖自己的上一票。",
+    page.page < page.totalPages ? "翻页：`@机器人 下一页`。" : "已到最后一页。",
+  );
+  return lines.join("\n");
+}
+
+export function renderCircleReviewSaved(
+  entry: CircleReviewEntry,
+): string {
+  const manual =
+    entry.manualCount && entry.manualCount > 0
+      ? `${entry.manualCount} 票，均分 ${formatScore(entry.manualAverage ?? entry.score)}`
+      : "暂无有效人工票";
+  return [
+    `已记录 **${entry.reviewCode}** 的人工评分。`,
+    `当前人工评分：${manual}；实际分数：${formatScore(entry.score)}。`,
+  ].join("\n");
+}
+
 export function circlePeriodBounds(
   period: CircleRankingPeriod,
   now: number,
@@ -379,21 +490,27 @@ export function circlePeriodBounds(
 
 function selectStatements(
   opinions: CircleOpinionRecord[],
-  stance: "black" | "white",
+  stance: CircleBoardStance,
 ): CircleStatementEntry[] {
   const messageAt = (opinion: CircleOpinionRecord) =>
     opinion.messageAt ?? Date.parse(opinion.analyzedAt);
+  const matches = (opinion: CircleOpinionRecord) =>
+    stance === "neutral"
+      ? opinion.stance === "neutral" || opinion.stance === "unrelated"
+      : opinion.stance === stance;
   return opinions
     .filter(
       (opinion) =>
-        opinion.stance === stance &&
-        opinion.score !== 0 &&
+        matches(opinion) &&
+        (stance === "neutral" || opinion.score !== 0) &&
         opinion.content.trim(),
     )
     .sort((left, right) =>
       stance === "white"
         ? right.score - left.score || messageAt(right) - messageAt(left)
-        : left.score - right.score || messageAt(right) - messageAt(left),
+        : stance === "black"
+          ? left.score - right.score || messageAt(right) - messageAt(left)
+          : right.score - left.score || messageAt(right) - messageAt(left),
     )
     .map((opinion, index) => ({
       rank: index + 1,
@@ -407,9 +524,10 @@ function selectStatements(
 export function mergeCircleTopStatements(
   entries: CircleTopStatement[],
   opinion: CircleOpinionRecord,
-  limit = 10,
+  limit = CIRCLE_BOARD_STORAGE_LIMIT,
 ): CircleTopStatement[] {
-  if (opinion.score === 0) return entries;
+  const boardStance = circleBoardStance(opinion.stance);
+  if (opinion.score === 0 && boardStance !== "neutral") return entries;
   const contentKey = normalizeCircleStatementContent(opinion.content);
   if (!contentKey) return entries;
   const messageAt = opinion.messageAt ?? Date.parse(opinion.analyzedAt);
@@ -418,10 +536,12 @@ export function mergeCircleTopStatements(
     senderId: opinion.senderId,
     senderName: opinion.senderName,
     content: opinion.content,
+    stance: opinion.stance,
+    agentScore: opinion.score,
     score: opinion.score,
+    reason: opinion.reason,
     messageAt,
   };
-  const stance = opinion.stance === "black" ? "black" : "white";
   const duplicateIndex = entries.findIndex(
     (entry) =>
       normalizeCircleStatementContent(entry.content) === contentKey,
@@ -434,10 +554,14 @@ export function mergeCircleTopStatements(
       .map((entry, index) =>
         index === duplicateIndex ? candidate : entry,
       )
-      .sort((left, right) => compareTopStatements(left, right, stance));
+      .sort((left, right) =>
+        compareTopStatements(left, right, boardStance),
+      );
   }
   return [...entries, candidate]
-    .sort((left, right) => compareTopStatements(left, right, stance))
+    .sort((left, right) =>
+      compareTopStatements(left, right, boardStance),
+    )
     .slice(0, Math.max(1, limit));
 }
 
@@ -447,12 +571,14 @@ export function buildCircleBoardFromAggregates(
   timeZone: string,
   whiteStatements: CircleTopStatement[],
   blackStatements: CircleTopStatement[],
+  neutralStatements: CircleTopStatement[],
   whiteSpeakers: CircleFrequencyEntry[],
   blackSpeakers: CircleFrequencyEntry[],
 ): CircleBoardSnapshot {
   const bounds = circlePeriodBounds(period, now, timeZone);
   const white = rankTopStatements(whiteStatements, "white");
   const black = rankTopStatements(blackStatements, "black");
+  const neutral = rankTopStatements(neutralStatements, "neutral");
   const participantIds = new Set<string>();
   let whiteCount = 0;
   let blackCount = 0;
@@ -470,21 +596,24 @@ export function buildCircleBoardFromAggregates(
     ...bounds,
     white,
     black,
+    neutral,
     whiteTopSpeaker: selectTopFrequencySpeaker(whiteSpeakers),
     blackTopSpeaker: selectTopFrequencySpeaker(blackSpeakers),
     whiteCount,
     blackCount,
+    neutralCount: neutralStatements.length,
     participants: participantIds.size,
   };
 }
 
 export function rankTopStatements(
   statements: CircleTopStatement[],
-  stance: "black" | "white",
+  stance: CircleBoardStance,
+  limit = CIRCLE_BOARD_DISPLAY_LIMIT,
 ): CircleStatementEntry[] {
   return [...statements]
     .sort((left, right) => compareTopStatements(left, right, stance))
-    .slice(0, 10)
+    .slice(0, Math.max(0, limit))
     .map((entry, index) => ({
       rank: index + 1,
       senderId: entry.senderId,
@@ -505,12 +634,14 @@ export function normalizeCircleStatementContent(content: string): string {
 function compareTopStatements(
   left: CircleTopStatement,
   right: CircleTopStatement,
-  stance: "black" | "white",
+  stance: CircleBoardStance,
 ): number {
   return (
     (stance === "white"
       ? right.score - left.score
-      : left.score - right.score) ||
+      : stance === "black"
+        ? left.score - right.score
+        : right.score - left.score) ||
     right.messageAt - left.messageAt ||
     left.messageId.localeCompare(right.messageId, "en")
   );
@@ -598,6 +729,22 @@ function selectTopSpeaker(
 
 function renderTopSpeaker(speaker?: CircleSpeakerEntry): string {
   return speaker ? `${speaker.senderName}（${speaker.count} 条）` : "暂无记录";
+}
+
+function stanceLabel(stance: CircleStance): string {
+  if (stance === "black") return "圈黑";
+  if (stance === "white") return "圈白";
+  if (stance === "neutral") return "中立";
+  return "无关";
+}
+
+function formatScore(score: number): string {
+  return `${score > 0 ? "+" : ""}${Number.isInteger(score) ? score : score.toFixed(1)}`;
+}
+
+function clipReviewContent(content: string): string {
+  const text = content.replace(/\s+/g, " ").trim();
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
 }
 
 function periodLabel(period: CircleRankingPeriod): string {

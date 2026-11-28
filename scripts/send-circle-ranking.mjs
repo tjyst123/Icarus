@@ -108,6 +108,7 @@ for (const group of groups) {
         period,
         period_offset: shouldUsePrevious ? "previous" : "current",
         _reference_now: referenceNow,
+        _external_delivery: true,
       },
       {
         agent: { session: { header: { id: group.sessionId } } },
@@ -130,6 +131,25 @@ for (const group of groups) {
       { scope: "group", targetId: group.groupOpenid },
       { localPath: report.path },
     );
+    if (report.followup) {
+      try {
+        await bot.sendText(
+          { scope: "group", targetId: group.groupOpenid },
+          report.followup,
+        );
+      } catch (error) {
+        console.warn(
+          JSON.stringify({
+            level: "warn",
+            message: "circle review followup send failed",
+            meta: {
+              deliveryKey,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          }),
+        );
+      }
+    }
     await deliveryStore.recordDelivery(deliveryKey, {
       sentAt: new Date().toISOString(),
       title: report.title,
@@ -143,6 +163,7 @@ for (const group of groups) {
       sent: true,
       title: report.title,
       path: report.path,
+      followupSent: Boolean(report.followup),
     });
   }
 }

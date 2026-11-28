@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",
+    "@tencent-connect/qqbot-nodejs": "1.0.6",
     "undici": "^7.16.0"
   }
 }

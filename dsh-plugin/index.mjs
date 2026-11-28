@@ -40,6 +40,7 @@ const [
     circleBoardTitle,
     hasCircleKeyword,
     isCircleRankingQuery,
+    isCircleReviewQuery,
     parseCircleOpinion,
     renderCircleJokeMaterial,
     renderCircleRankingMarkdown,
@@ -88,6 +89,8 @@ const sessionTurns = new Map();
 const pendingPresentations = new WeakMap();
 const circleAnalysisInFlight = new Map();
 const resolvedGroupKeys = new Map();
+const reviewInviteLinks = new Map();
+let qqDeliveryBot;
 const DOTA_CONTEXT_MS = 30 * 60 * 1000;
 const OUT_OF_SCOPE_MESSAGE =
   "暂不支持此能力。目前只处理 Dota 账号、比赛和表现分析。";
@@ -107,6 +110,7 @@ export function apply(ctx) {
   ctx.tools.register(reportTool());
   ctx.tools.register(circleRankingTool());
   ctx.tools.register(circleJokeTool());
+  ctx.tools.register(circleReviewLinkTool());
 
   globalThis[CIRCLE_INGEST_SYMBOL] = ingestGroupMessage;
   logger.info("circle watch ingress bridge registered");
@@ -738,15 +742,18 @@ function circleRankingTool() {
           path: { type: "string" },
           title: { type: "string" },
           period: { type: "string" },
+          followup: { type: "string" },
         },
-        required: ["markdown", "path", "title", "period"],
+        required: ["markdown", "path", "title", "period", "followup"],
         additionalProperties: false,
       },
       render(_args, value) {
         return [
           {
             type: "text",
-            text: `${value.markdown}\n\n> 榜单长图已生成，将在本轮回复后自动发送。`,
+            text: value.followup
+              ? `榜单长图已生成，将在本轮回复后自动发送。不要复述榜单，请只原样输出下面这条圈评提示：\n${value.followup}`
+              : `${value.markdown}\n\n> 榜单长图已生成，将在本轮回复后自动发送。`,
           },
         ];
       },
@@ -778,15 +785,138 @@ function circleRankingTool() {
       );
       const markdown = renderCircleRankingMarkdown(snapshot);
       const path = await renderCircleRankingPng(snapshot);
+      let followup = "";
+      if (groupKey) {
+        try {
+          followup = circleReviewFollowup(await getCircleReviewUrl(groupKey));
+        } catch (error) {
+          logger.warn("circle review link generation failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (
+        !args._external_delivery &&
+        followup &&
+        groupKey &&
+        (await deliverCircleRanking(groupKey, path, followup, exec))
+      ) {
+        return {
+          markdown,
+          path,
+          title: circleBoardTitle(snapshot.period),
+          period,
+          followup,
+        };
+      }
       finishWithImage(exec, path, circleBoardTitle(snapshot.period));
       return {
         markdown,
         path,
         title: circleBoardTitle(snapshot.period),
         period,
+        followup,
       };
     },
   };
+}
+
+function circleReviewLinkTool() {
+  return {
+    name: "dota_circle_review_link",
+    description:
+      "获取当前群的网页人工评审入口。帖子浏览、分类筛选、逐条评分和多人平均都在网页完成；QQ 只返回一条专属链接，不在群内展开评审清单。用户只输入“圈评”，或提到圈榜人工评审、开放圈评、获取评审网页时调用。",
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: "object",
+        properties: {
+          markdown: { type: "string" },
+          url: { type: "string" },
+        },
+        required: ["markdown", "url"],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        return [{ type: "text", text: value.markdown }];
+      },
+    },
+    timeoutMs: 15_000,
+    async execute(_args, exec) {
+      const sessionId = exec?.agent?.session?.header?.id;
+      const groupKey = sessionId
+        ? await resolveGroupKey(sessionId)
+        : undefined;
+      if (!groupKey) throw new Error("无法确定当前群，未生成评审链接");
+      const url = await getCircleReviewUrl(groupKey);
+      return {
+        markdown: `圈榜人工评审网页：${url}\n\n首次进入需填写群内昵称；评分和多人平均都在网页内完成。`,
+        url,
+      };
+    },
+  };
+}
+
+async function getCircleReviewUrl(groupKey) {
+  const cached = reviewInviteLinks.get(groupKey);
+  if (cached && cached.expiresAt > Date.now() + 60_000) {
+    return cached.url;
+  }
+  const baseUrl = String(process.env.CIRCLE_REVIEW_BASE_URL || "").replace(
+    /\/+$/,
+    "",
+  );
+  if (!baseUrl) {
+    throw new Error("管理员尚未配置网页评审地址");
+  }
+  const invite = await circleWatch.createReviewInvite(
+    groupKey,
+    365 * 24 * 60 * 60 * 1000,
+  );
+  const url = `${baseUrl}/r/${invite.token}`;
+  reviewInviteLinks.set(groupKey, { url, expiresAt: invite.expiresAt });
+  return url;
+}
+
+function circleReviewFollowup(url) {
+  return `别只看榜，来“圈评”打几分。多人评分取平均，没人打分才用 Agent 分。一起把圈榜打准：${url}`;
+}
+
+async function deliverCircleRanking(groupKey, path, followup, exec) {
+  const appId = process.env.QQBOT_APPID;
+  const appSecret = process.env.QQBOT_SECRET;
+  if (!appId || !appSecret) return false;
+  try {
+    if (!qqDeliveryBot) {
+      const { QQBot } = await import("@tencent-connect/qqbot-nodejs");
+      qqDeliveryBot = new QQBot({
+        appId,
+        appSecret,
+        transport: "websocket",
+        logger,
+      });
+    }
+    const target = { scope: "group", targetId: groupKey };
+    await qqDeliveryBot.sendImage(target, { localPath: path });
+    try {
+      await qqDeliveryBot.sendText(target, followup);
+    } catch (error) {
+      logger.warn("circle review followup send failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    exec?.concludeTurn?.();
+    return true;
+  } catch (error) {
+    logger.warn("circle ranking direct delivery failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
 }
 
 function circleJokeTool() {
@@ -1008,10 +1138,14 @@ async function ingestGroupMessage(payload) {
   if (!messageId || !payload?.groupOpenid) {
     return;
   }
+  if (isBotMention(payload)) {
+    return;
+  }
   const cached = await rememberGroupMessage({ ...payload, id: messageId });
   if (
     hasCircleKeyword(cached.content) &&
-    !isCircleRankingQuery(cached.content)
+    !isCircleRankingQuery(cached.content) &&
+    !isCircleReviewQuery(cached.content)
   ) {
     const context = await circleWatch.getContext(cached.groupKey, cached, 2);
     void analyzeCircleMessage(cached, context);
@@ -1028,11 +1162,6 @@ async function rememberGroupMessage(payload) {
         .join(" ")
     : "";
   const timestamp = Date.parse(payload.timestamp);
-  const mentioned =
-    payload.mentioned === true ||
-    payload.rawEventType === "GROUP_AT_MESSAGE_CREATE" ||
-    (Array.isArray(payload.mentions) &&
-      payload.mentions.some((mention) => mention?.is_you === true));
   return circleWatch.recordMessage({
     id: `qq:${payload.id}`,
     groupKey: payload.groupOpenid,
@@ -1040,10 +1169,19 @@ async function rememberGroupMessage(payload) {
     senderName: payload.senderName || "群成员",
     content:
       String(payload.content || "").trim() || attachmentSummary || "[非文本消息]",
-    mentioned,
+    mentioned: false,
     receivedAt: Date.now(),
     ...(Number.isFinite(timestamp) ? { sentAt: timestamp } : {}),
   });
+}
+
+function isBotMention(payload) {
+  return (
+    payload?.mentioned === true ||
+    payload?.rawEventType === "GROUP_AT_MESSAGE_CREATE" ||
+    (Array.isArray(payload?.mentions) &&
+      payload.mentions.some((mention) => mention?.is_you === true))
+  );
 }
 
 async function analyzeCircleMessage(message, context) {
@@ -1212,6 +1350,7 @@ async function classifyIntent(text) {
                 "能力包括：Dota 账号、比赛、选手、英雄、战绩、复盘、长图报告；",
                 "圈哥相关群聊言论档案，以及圈榜、圈周榜、圈月榜、圈年榜、圈总榜、",
                 "圈黑榜、圈白榜、黑白榜、发言最多者和上周/上月/去年榜单查询；",
+                "用户输入“圈评”或提到圈榜人工评审时，返回网页评审链接；网页内可筛选、评分和查看多人平均；",
                 "也包括参考圈黑、圈白 Top 10 言论创作圈哥笑话。",
                 "询问、查看、生成、排名或继续讨论这些内容时返回 in_scope=true；",
                 "普通闲聊、其他游戏或无关话题返回 false。",
@@ -1294,13 +1433,15 @@ function rewriteActorMessage(message, verifiedMaster) {
 
 function hasExplicitDotaIntent(text) {
   if (/\b\d{6,20}\b/.test(text)) return true;
-  return /dota|刀塔|账号|玩家|选手|比赛|对局|这局|本局|英雄池|英雄|分路|补刀|经济差|经验差|参战|kda|gpm|xpm|mmr|天梯|段位|生涯|历史|活跃|分段适应|组排|单排|五排|搭档|队友|开黑|圈黑|圈白|圈黑榜|圈白榜|圈子榜|圈哥榜|言论榜|榜单|圈榜|圈周榜|圈月榜|圈年榜|圈总榜|黑白榜|圈.*榜|榜.*圈|发言最多|发言频次|上周.*榜|上月.*榜|去年.*榜|圈哥笑话|圈子笑话|圈黑圈白.*笑话|笑话.*圈哥|整活.*圈哥|圈哥.*整活|配合|复盘|战报|录像|回放|输了|赢了|阵容|出装/i.test(
+  if (text.includes("圈评")) return true;
+  return /dota|刀塔|账号|玩家|选手|比赛|对局|这局|本局|英雄池|英雄|分路|补刀|经济差|经验差|参战|kda|gpm|xpm|mmr|天梯|段位|生涯|历史|活跃|分段适应|组排|单排|五排|搭档|队友|开黑|圈黑|圈白|圈黑榜|圈白榜|圈子榜|圈哥榜|言论榜|榜单|圈榜|圈周榜|圈月榜|圈年榜|圈总榜|黑白榜|圈.*榜|榜.*圈|开放.*圈|圈榜.*评审|圈.*标注|人工.*评分|人工.*评审|评审.*网页|评分.*网页|发言最多|发言频次|上周.*榜|上月.*榜|去年.*榜|圈哥笑话|圈子笑话|圈黑圈白.*笑话|笑话.*圈哥|整活.*圈哥|圈哥.*整活|配合|复盘|战报|录像|回放|输了|赢了|阵容|出装/i.test(
     text,
   );
 }
 
 function hasFollowUpIntent(text) {
-  return /他|她|这局|那局|刚才|上面|继续|详细|报告|复盘|展开|点评|评价|表现|发挥|分析一下|再说说|说说|输了|赢了|搭档|队友|开黑|生涯|长期|历史|圈黑|圈白|圈榜|圈周榜|圈月榜|圈年榜|黑白榜|上周.*榜|上月.*榜|去年.*榜|笑话|整活/i.test(
+  if (text.includes("圈评")) return true;
+  return /他|她|这局|那局|刚才|上面|继续|详细|报告|复盘|展开|点评|评价|表现|发挥|分析一下|再说说|说说|输了|赢了|搭档|队友|开黑|生涯|长期|历史|圈黑|圈白|圈榜|圈周榜|圈月榜|圈年榜|黑白榜|评审|标注|网页|上周.*榜|上月.*榜|去年.*榜|笑话|整活/i.test(
     text,
   );
 }

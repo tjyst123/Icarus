@@ -31,6 +31,7 @@ assert.deepEqual(
   [
     "dota_circle_joke",
     "dota_circle_rankings",
+    "dota_circle_review_link",
     "dota_match_overview",
     "dota_peer_circle",
     "dota_player_career",

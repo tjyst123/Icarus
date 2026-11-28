@@ -67,6 +67,7 @@ process.env.QQBOT_DATA_DIR = qqbotDataRoot;
 process.env.QQBOT_MASTER_OPENIDS = "master-openid";
 process.env.QQBOT_MASTER_QQ_IDS = "100000000";
 process.env.DEEPSEEK_API_KEY = "smoke-key";
+process.env.CIRCLE_REVIEW_BASE_URL = "https://review.example.test";
 process.env.HTTPS_PROXY = "";
 process.env.HTTP_PROXY = "";
 process.env.ALL_PROXY = "";
@@ -127,6 +128,7 @@ await writeFile(
 );
 
 const cleanups = [];
+let verifyStore;
 try {
   const { CircleWatchStore } = await import(
     pathToFileURL(join(root, "dist/src/analysis/sqlite-store.js")).href
@@ -142,6 +144,8 @@ try {
     ["u-black-a", "老黑", "black", -73, "继续上强度"],
     ["u-black-b", "路人黑", "black", -55, "负面评价"],
     ["u-black-c", "复读黑", "black", -99, "嘲讽圈哥"],
+    ["u-neutral-a", "中立甲", "neutral", 0, "只是提到圈哥"],
+    ["u-unrelated", "路过乙", "unrelated", 0, "朋友圈讨论"],
   ];
   for (const [senderId, senderName, stance, score, reason] of records) {
     await store.recordOpinion({
@@ -246,6 +250,29 @@ try {
     },
   );
   assert.equal(jokeGateEntered, true);
+  let reviewGateEntered = false;
+  await preStep(
+    {
+      messages: [
+        {
+          content: [
+            {
+              type: "text",
+              text: "[群友 (user-chat)] 圈评 (@you)",
+            },
+          ],
+        },
+      ],
+      step: 1,
+      turn: 1,
+      agent: { session: { header: { id: "smoke-session" } } },
+    },
+    async () => {
+      reviewGateEntered = true;
+      return { kind: "enter", messages: [] };
+    },
+  );
+  assert.equal(reviewGateEntered, true);
   const intentCallsBefore = intentClassifierCalls;
   let semanticCircleEntered = false;
   await preStep(
@@ -271,7 +298,7 @@ try {
   );
   assert.equal(semanticCircleEntered, true);
   assert.equal(intentClassifierCalls, intentCallsBefore + 1);
-  const verifyStore = new CircleWatchStore({ directory: circleRoot });
+  verifyStore = new CircleWatchStore({ directory: circleRoot });
   const cachedMessages = await verifyStore.listCachedMessages();
   assert.equal(cachedMessages.length, 2);
   assert.equal(cachedMessages[0]?.groupKey, "smoke-group-stable");
@@ -288,6 +315,23 @@ try {
   assert.equal(aggregateBoard.blackCount, 5);
   assert.equal(aggregateBoard.black.length, 4);
   assert.equal(await verifyStore.listPending().then((items) => items.length), 0);
+  const callsBeforeBotMention = circleClassifierCalls;
+  await groupMessageIngress(
+    {
+      ...input("at-bot-opinion", "圈哥这波真的太菜了"),
+      mentioned: true,
+      rawEventType: "GROUP_AT_MESSAGE_CREATE",
+    },
+    next,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(circleClassifierCalls, callsBeforeBotMention);
+  assert.equal((await verifyStore.listCachedMessages()).length, 2);
+  const callsBeforeReviewKeyword = circleClassifierCalls;
+  await groupMessageIngress(input("review-keyword", "圈评"), next);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(circleClassifierCalls, callsBeforeReviewKeyword);
+  assert.equal((await verifyStore.listCachedMessages()).length, 3);
   assert.match(
     String(circleClassifierRequest?.messages?.[0]?.content),
     /总榜 Top 10/,
@@ -317,6 +361,10 @@ try {
   assert.doesNotMatch(result.markdown, /复读白|复读黑/);
   assert.match(result.markdown, /圈黑：老黑（2 条）/);
   assert.match(result.markdown, /圈白：阿白（2 条）/);
+  assert.match(
+    result.followup,
+    /^别只看榜，来“圈评”打几分。多人评分取平均，没人打分才用 Agent 分。一起把圈榜打准：https:\/\/review\.example\.test\/r\//,
+  );
   assert.equal((await readFile(result.path)).subarray(1, 4).toString("ascii"), "PNG");
   const allTime = await tools.get("dota_circle_rankings").execute(
     { period: "all" },
@@ -354,11 +402,23 @@ try {
   assert.match(joke.material, /圈白 Top \d+/);
   assert.match(joke.material, /只输出笑话成品/);
   assert.doesNotMatch(joke.material, /\d+ 分/);
+  const reviewLink = await tools
+    .get("dota_circle_review_link")
+    .execute(
+      {},
+      { agent: { session: { header: { id: "smoke-session" } } } },
+    );
+  assert.match(
+    reviewLink.url,
+    /^https:\/\/review\.example\.test\/r\/[A-Za-z0-9_-]{32}$/,
+  );
+  assert.match(reviewLink.markdown, /网页内完成/);
   await copyFile(result.path, join(root, "circle-ranking-preview.png"));
   verifyStore.close();
   console.log(JSON.stringify({ path: result.path, markdown: result.markdown }));
 } finally {
   for (const cleanup of cleanups.reverse()) cleanup();
   await new Promise((resolve) => classifier.close(resolve));
+  verifyStore?.close();
   await rm(temporary, { recursive: true, force: true });
 }
