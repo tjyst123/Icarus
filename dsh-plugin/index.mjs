@@ -119,6 +119,7 @@ const OUT_OF_SCOPE_MESSAGE =
 const ADMIN_MARKER = "[TRUSTED_ACTOR: ADMIN]";
 const CIRCLE_ANCHOR_ACCOUNT_ID = 185012790;
 const CIRCLE_INGEST_SYMBOL = Symbol.for("qq-dota.circle-watch.ingest");
+const CIRCLE_DELIVERY_SYMBOL = Symbol.for("qq-dota.group-delivery");
 
 export const name = "qq-dota-agent";
 export const inject = ["tools"];
@@ -909,6 +910,19 @@ function circleReviewFollowup(url) {
 }
 
 async function deliverCircleRanking(groupKey, path, followup, exec) {
+  const bridge = globalThis[CIRCLE_DELIVERY_SYMBOL];
+  if (typeof bridge?.sendImageAndFollowup === "function") {
+    try {
+      await bridge.sendImageAndFollowup(groupKey, path, followup);
+      exec?.concludeTurn?.();
+      return true;
+    } catch (error) {
+      logger.warn("circle ranking gateway delivery failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
   const appId = process.env.QQBOT_APPID;
   const appSecret = process.env.QQBOT_SECRET;
   if (!appId || !appSecret) return false;

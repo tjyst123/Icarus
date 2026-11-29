@@ -487,6 +487,29 @@ try {
     typeof jokeHistoryFile.groups["smoke-group-stable"]?.[0]?.domain,
     "string",
   );
+  const deliveryCalls = [];
+  let bridgedConcluded = false;
+  globalThis[Symbol.for("qq-dota.group-delivery")] = {
+    async sendImageAndFollowup(groupOpenid, localPath, followup) {
+      deliveryCalls.push({ groupOpenid, localPath, followup });
+    },
+  };
+  const bridgedRanking = await tools.get("dota_circle_rankings").execute(
+    { period: "week" },
+    {
+      agent: { session: { header: { id: "smoke-session" } } },
+      concludeTurn() {
+        bridgedConcluded = true;
+      },
+    },
+  );
+  assert.equal(bridgedConcluded, true);
+  assert.equal(deliveryCalls.length, 1);
+  assert.equal(deliveryCalls[0]?.groupOpenid, "smoke-group-stable");
+  assert.equal(deliveryCalls[0]?.localPath, bridgedRanking.path);
+  assert.equal(deliveryCalls[0]?.followup, bridgedRanking.followup);
+  delete globalThis[Symbol.for("qq-dota.group-delivery")];
+
   const reviewLink = await tools
     .get("dota_circle_review_link")
     .execute(
@@ -502,6 +525,7 @@ try {
   verifyStore.close();
   console.log(JSON.stringify({ path: result.path, markdown: result.markdown }));
 } finally {
+  delete globalThis[Symbol.for("qq-dota.group-delivery")];
   for (const cleanup of cleanups.reverse()) cleanup();
   await new Promise((resolve) => classifier.close(resolve));
   verifyStore?.close();

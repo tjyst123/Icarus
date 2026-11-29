@@ -28,13 +28,22 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     await writeFile(
       join(gateway, "bootstrap.js"),
       "export async function bootstrapGateway(ctx, deps) {\n" +
-        "    const { bot, config, manager, logger, setupMiddlewares, resolveReplyTarget, replyLimiter, handleInbound } = deps;\n" +
+        "    const { bot, config, manager, logger, setupMiddlewares, resolveReplyTarget, sendResolvedMarkdown, DeliverablesDeliverer, ReplyLimiter, handleInbound } = deps;\n" +
         "    setupMiddlewares(bot, config, manager, logger);\n" +
         "    // ── 入站：经过中间件链后的消息交给 dsh agent ──\n" +
         "    bot.on('message', async (mCtx) => {\n" +
         "        const msg = mCtx.message;\n" +
         "        await handleInbound(mCtx, manager, config, logger);\n" +
         "    });\n" +
+        "    const replyLimiter = new ReplyLimiter({ limit: 4 });\n" +
+        "    const sender = {\n" +
+        "        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),\n" +
+        "    };\n" +
+        "    const mediaSender = {\n" +
+        "        sendImage: (target, source) => bot.sendImage(resolveReplyTarget(target, replyLimiter, false), source),\n" +
+        "    };\n" +
+        "    const deliverablesDeliverer = new DeliverablesDeliverer(sender, mediaSender, config, logger);\n" +
+        "    return { sender, deliverablesDeliverer };\n" +
         "}\n",
     );
     await writeFile(
@@ -71,11 +80,19 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     assert.match(bootstrap, /setupMiddlewares\(bot, config, manager, logger, ctx\)/);
     assert.match(bootstrap, /qq group gateway event/);
     assert.match(bootstrap, /\[qq-dota-mention-ack\]/);
+    assert.match(bootstrap, /\[qq-dota-reply-mention-track\]/);
+    assert.match(bootstrap, /\[qq-dota-reply-mention-sender\]/);
+    assert.match(bootstrap, /\[qq-dota-reply-mention-deliver\]/);
     assert.match(bootstrap, /已经接收到消息，正在处理，请稍后/);
     assert.ok(
       bootstrap.indexOf("[qq-dota-mention-ack]") <
         bootstrap.indexOf("await handleInbound(mCtx, manager, config, logger);"),
       "mention ack must run before handleInbound",
+    );
+    assert.ok(
+      bootstrap.indexOf("[qq-dota-reply-mention-track]") <
+        bootstrap.indexOf("await handleInbound(mCtx, manager, config, logger);"),
+      "mention tracking must run before handleInbound",
     );
     assert.match(middleware, /dshCtx\.waterfall\('qqbot\/group-message'/);
     assert.match(middleware, /circle watch ingress message/);
@@ -178,8 +195,33 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     const messageListeners: Array<(mCtx: any) => Promise<void>> = [];
     const callOrder: string[] = [];
     let failNextSendText = false;
+    let failNextImage = false;
     const warnings: string[] = [];
-    await bootstrapGateway(
+    let activeSender: any;
+    let activeDeliverer: any;
+    class MockReplyLimiter {}
+    class MockDeliverablesDeliverer {
+      sender: any;
+      mediaBot: any;
+      constructor(sender: any, mediaBot: any) {
+        this.sender = sender;
+        this.mediaBot = mediaBot;
+      }
+      async deliver(record: any, files: any[]) {
+        if (failNextImage) {
+          failNextImage = false;
+          await this.sender.sendMarkdown(
+            record.replyTarget,
+            `📎 已生成文件（未能直接发送）：\n- ${files[0].path}`,
+          );
+          return;
+        }
+        await this.mediaBot.sendImage(record.replyTarget, {
+          localPath: files[0].path,
+        });
+      }
+    }
+    const gw = await bootstrapGateway(
       {},
       {
         bot: {
@@ -192,6 +234,11 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
               throw new Error("temporary network error");
             }
             callOrder.push(`ack:${target.scope}:${target.msgId}:${content}`);
+          },
+          async sendImage(target: any, source: any) {
+            callOrder.push(
+              `image:${target.scope}:${target.msgId}:${source.localPath}`,
+            );
           },
         },
         config: {},
@@ -206,47 +253,160 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
         resolveReplyTarget(target: any) {
           return target;
         },
-        replyLimiter: {},
+        async sendResolvedMarkdown(_bot: any, target: any, content: string) {
+          callOrder.push(`md:${target.scope}:${target.msgId}:${content}`);
+        },
+        DeliverablesDeliverer: MockDeliverablesDeliverer,
+        ReplyLimiter: MockReplyLimiter,
         async handleInbound(mCtx: any) {
           callOrder.push(`inbound:${mCtx.message.messageId}`);
         },
       },
     );
+    activeSender = gw.sender;
+    activeDeliverer = gw.deliverablesDeliverer;
     assert.equal(messageListeners.length, 1);
 
+    // 1. Group @bot + multi-chunk text reply -> ack has NO @, first chunk gets @, second does not
     await messageListeners[0]!({
       message: {
         kind: "group",
         messageId: "group-at-1",
+        senderId: "user-1",
         rawEventType: "GROUP_AT_MESSAGE_CREATE",
         mentions: [{ scope: "single", is_you: true }],
       },
       state: { mention: { wasMentioned: true } },
       replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-1" },
     });
+    await activeSender.sendMarkdown(
+      { scope: "group", targetId: "g1", msgId: "group-at-1" },
+      "第一段",
+    );
+    await activeSender.sendMarkdown(
+      { scope: "group", targetId: "g1", msgId: "group-at-1" },
+      "第二段",
+    );
     assert.deepEqual(callOrder, [
       "ack:group:group-at-1:已经接收到消息，正在处理，请稍后",
       "inbound:group-at-1",
+      'md:group:group-at-1:<qqbot-at-user id="user-1" />\n第一段',
+      "md:group:group-at-1:第二段",
     ]);
 
+    // 2. Group @bot + pure image deliverable -> image first, then standalone @
+    callOrder.length = 0;
+    await messageListeners[0]!({
+      message: {
+        kind: "group",
+        messageId: "group-at-img",
+        senderId: "user-2",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        mentions: [{ scope: "single", is_you: true }],
+      },
+      state: { mention: { wasMentioned: true } },
+      replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-img" },
+    });
+    await activeDeliverer.deliver(
+      {
+        replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-img" },
+      },
+      [{ path: "/tmp/report.png" }],
+    );
+    assert.deepEqual(callOrder, [
+      "ack:group:group-at-img:已经接收到消息，正在处理，请稍后",
+      "inbound:group-at-img",
+      "image:group:group-at-img:/tmp/report.png",
+      'md:group:group-at-img:<qqbot-at-user id="user-2" />',
+    ]);
+
+    // 3. Group @bot + failed image deliverable fallback -> fallback text gets @ once, no extra @
+    callOrder.length = 0;
+    failNextImage = true;
+    await messageListeners[0]!({
+      message: {
+        kind: "group",
+        messageId: "group-at-img-fail",
+        senderId: "user-2b",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        mentions: [{ scope: "single", is_you: true }],
+      },
+      state: { mention: { wasMentioned: true } },
+      replyTarget: {
+        scope: "group",
+        targetId: "g1",
+        msgId: "group-at-img-fail",
+      },
+    });
+    await activeDeliverer.deliver(
+      {
+        replyTarget: {
+          scope: "group",
+          targetId: "g1",
+          msgId: "group-at-img-fail",
+        },
+      },
+      [{ path: "/tmp/missing.png" }],
+    );
+    assert.deepEqual(callOrder, [
+      "ack:group:group-at-img-fail:已经接收到消息，正在处理，请稍后",
+      "inbound:group-at-img-fail",
+      'md:group:group-at-img-fail:<qqbot-at-user id="user-2b" />\n📎 已生成文件（未能直接发送）：\n- /tmp/missing.png',
+    ]);
+
+    // 4. Group @bot + circle ranking bridge (image + followup) -> image first, followup gets @
+    callOrder.length = 0;
+    await messageListeners[0]!({
+      message: {
+        kind: "group",
+        messageId: "group-at-rank",
+        senderId: "user-3",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        mentions: [{ scope: "single", is_you: true }],
+      },
+      state: { mention: { wasMentioned: true } },
+      replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-rank" },
+    });
+    const bridge = (globalThis as Record<symbol, any>)[
+      Symbol.for("qq-dota.group-delivery")
+    ];
+    await bridge.sendImageAndFollowup("g1", "/tmp/circle.png", "圈评链接文本");
+    assert.deepEqual(callOrder, [
+      "ack:group:group-at-rank:已经接收到消息，正在处理，请稍后",
+      "inbound:group-at-rank",
+      "image:group:group-at-rank:/tmp/circle.png",
+      'md:group:group-at-rank:<qqbot-at-user id="user-3" />\n圈评链接文本',
+    ]);
+
+    // 5. C2C message -> no ack, no @
     callOrder.length = 0;
     await messageListeners[0]!({
       message: {
         kind: "c2c",
         messageId: "c2c-1",
+        senderId: "c2c-user",
         rawEventType: "C2C_MESSAGE_CREATE",
       },
       state: {},
       replyTarget: { scope: "c2c", targetId: "u1", msgId: "c2c-1" },
     });
-    assert.deepEqual(callOrder, ["inbound:c2c-1"]);
+    await activeSender.sendMarkdown(
+      { scope: "c2c", targetId: "u1", msgId: "c2c-1" },
+      "私聊回复",
+    );
+    assert.deepEqual(callOrder, [
+      "inbound:c2c-1",
+      "md:c2c:c2c-1:私聊回复",
+    ]);
 
+    // 6. Ack send failure does not block handleInbound
     callOrder.length = 0;
     failNextSendText = true;
     await messageListeners[0]!({
       message: {
         kind: "group",
         messageId: "group-at-2",
+        senderId: "user-4",
         rawEventType: "GROUP_AT_MESSAGE_CREATE",
       },
       state: { mention: { wasMentioned: true } },
@@ -263,6 +423,9 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     );
     assert.doesNotMatch(backup, /qqbot\/group-message/);
   } finally {
+    delete (globalThis as Record<symbol, unknown>)[
+      Symbol.for("qq-dota.group-delivery")
+    ];
     await rm(directory, { recursive: true, force: true });
   }
 });

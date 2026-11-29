@@ -147,6 +147,142 @@ ${inboundCall}`;
       "bootstrap handleInbound anchor",
     );
   }
+
+  const trackMarker = "// [qq-dota-reply-mention-track]";
+  if (!next.includes(trackMarker)) {
+    const inboundCall =
+      "        await handleInbound(mCtx, manager, config, logger);";
+    const trackHook = `        ${trackMarker}
+        if (msg.kind === 'group' && mCtx.replyTarget?.targetId && msg.senderId) {
+            pendingReplyMentions.set(mCtx.replyTarget.targetId, {
+                msgId: mCtx.replyTarget.msgId,
+                senderId: msg.senderId,
+                mentioned: false,
+            });
+        }
+${inboundCall}`;
+    next = replaceOnce(
+      next,
+      inboundCall,
+      trackHook,
+      "bootstrap mention track anchor",
+    );
+  }
+
+  const senderMarker = "// [qq-dota-reply-mention-sender]";
+  if (!next.includes(senderMarker)) {
+    const limiterLine = "    const replyLimiter = new ReplyLimiter({ limit: 4 });";
+    const stateHelpers = `${limiterLine}
+    ${senderMarker}
+    const pendingReplyMentions = new Map();
+    const consumeReplyMention = (target) => {
+        if (target?.scope !== 'group' || !target.targetId)
+            return undefined;
+        const entry = pendingReplyMentions.get(target.targetId);
+        if (!entry || entry.mentioned || !entry.senderId)
+            return undefined;
+        if (target.msgId && entry.msgId && target.msgId !== entry.msgId)
+            return undefined;
+        entry.mentioned = true;
+        return entry.senderId;
+    };
+    const formatReplyMention = (senderId, content) => (content
+        ? \`<qqbot-at-user id="\${senderId}" />\\n\${content}\`
+        : \`<qqbot-at-user id="\${senderId}" />\`);`;
+    next = replaceOnce(
+      next,
+      limiterLine,
+      stateHelpers,
+      "bootstrap replyLimiter anchor",
+    );
+
+    const sendMarkdownLine =
+      "        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),";
+    const wrappedSendMarkdown = `        sendMarkdown: (target, content, opts) => {
+            const mentionUserId = consumeReplyMention(target);
+            const finalContent = mentionUserId
+                ? formatReplyMention(mentionUserId, content)
+                : content;
+            return sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), finalContent, opts);
+        },`;
+    next = replaceOnce(
+      next,
+      sendMarkdownLine,
+      wrappedSendMarkdown,
+      "bootstrap sendMarkdown anchor",
+    );
+  }
+
+  const deliverMarker = "// [qq-dota-reply-mention-deliver]";
+  if (!next.includes(deliverMarker)) {
+    const deliverLine =
+      "    const deliverablesDeliverer = new DeliverablesDeliverer(sender, mediaSender, config, logger);";
+    const deliverHook = `${deliverLine}
+    ${deliverMarker}
+    const originalDeliver = deliverablesDeliverer.deliver.bind(deliverablesDeliverer);
+    deliverablesDeliverer.deliver = async (record, files) => {
+        await originalDeliver(record, files);
+        const mentionUserId = consumeReplyMention(record?.replyTarget);
+        if (mentionUserId) {
+            try {
+                await sendResolvedMarkdown(
+                    bot,
+                    resolveReplyTarget(record.replyTarget, replyLimiter, true),
+                    formatReplyMention(mentionUserId, ''),
+                );
+            }
+            catch (mentionErr) {
+                logger.warn(\`im-qqbot: post-media mention failed: \${mentionErr instanceof Error ? mentionErr.message : String(mentionErr)}\`);
+            }
+        }
+    };
+    globalThis[Symbol.for('qq-dota.group-delivery')] = {
+        async sendImageAndFollowup(groupOpenid, localPath, followup) {
+            const entry = pendingReplyMentions.get(groupOpenid);
+            const baseTarget = {
+                scope: 'group',
+                targetId: groupOpenid,
+                ...(entry?.msgId ? { msgId: entry.msgId } : {}),
+            };
+            await mediaSender.sendImage(baseTarget, { localPath });
+            if (followup) {
+                try {
+                    await sender.sendMarkdown(baseTarget, followup);
+                }
+                catch (followupErr) {
+                    logger.warn(\`im-qqbot: markdown followup failed, falling back to text: \${followupErr instanceof Error ? followupErr.message : String(followupErr)}\`);
+                    try {
+                        await bot.sendText(resolveReplyTarget(baseTarget, replyLimiter, false), followup);
+                    }
+                    catch (textErr) {
+                        logger.warn(\`im-qqbot: text followup fallback failed: \${textErr instanceof Error ? textErr.message : String(textErr)}\`);
+                    }
+                }
+            }
+            else {
+                const mentionUserId = consumeReplyMention(baseTarget);
+                if (mentionUserId) {
+                    try {
+                        await sendResolvedMarkdown(
+                            bot,
+                            resolveReplyTarget(baseTarget, replyLimiter, true),
+                            formatReplyMention(mentionUserId, ''),
+                        );
+                    }
+                    catch (mentionErr) {
+                        logger.warn(\`im-qqbot: post-image mention failed: \${mentionErr instanceof Error ? mentionErr.message : String(mentionErr)}\`);
+                    }
+                }
+            }
+        },
+    };`;
+    next = replaceOnce(
+      next,
+      deliverLine,
+      deliverHook,
+      "bootstrap deliverablesDeliverer anchor",
+    );
+  }
   return next;
 }
 
