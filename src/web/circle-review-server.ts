@@ -107,6 +107,7 @@ export async function startCircleReviewServer(
   const server = createCircleReviewServer({
     store,
     ...(options.staticDir ? { staticDir: options.staticDir } : {}),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.secureCookies === undefined
       ? {}
       : { secureCookies: options.secureCookies }),

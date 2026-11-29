@@ -31,6 +31,7 @@ Icarus 是一个 QQ 群 Dota 2 数据分析机器人。它通过腾讯官方 QQ 
   Markdown 与 1600 像素宽 PNG。
 - 自动榜单：周一、每月第一天、每年第一天 09:00 主动发送刚结束周期的对应榜单。
 - 开播通知：圈哥（B 站 UID `4875349`）开播后，主动向 QQ 群发送直播标题和直播间链接。
+- 战绩通知：Steam 高频检查圈哥新对局，发现完赛后由 OpenDota 补齐详情，向 QQ 群推送胜负、英雄、KDA、时长和模式。
 - Agent 能力说明包含开播自动通知；群消息包含 `@全体成员` 或 `@所有人` 时静默忽略。
 - 管理员直接辱骂机器人时，只回复一句简短认错，不争辩、不解释且不调用工具。
 - 比赛查询：结果、阵容、选手数据、经济/经验曲线和关键差距。
@@ -208,6 +209,59 @@ npm run check:bilibili
 
 QQ 官方群事件返回成员 OpenID，不是数字 QQ 号。
 
+## 圈哥战绩通知
+
+`qq-dota-circle-matches.service` 常驻运行，默认每 10 秒调用一次 Steam Web API
+`GetMatchHistory`，账号为 `185012790`。Steam 负责快速发现新的 `match_id`；发现新局后，
+只调用一次 OpenDota 比赛详情补齐胜负、英雄、KDA、时长和模式。因此高频检测不会消耗
+OpenDota 的每日 3,000 次查询额度。
+
+```text
+【圈哥战绩】负
+英雄：瘟疫法师
+KDA：6/11/16
+时长：43分16秒
+模式：全英雄选择（排位）
+结束：2026/11/29 21:15
+比赛：https://www.opendota.com/matches/9110493237
+
+这把主打一个重在参与，输赢交给天意，人头交给对面。
+```
+
+最后一句结合胜负、KDA、时长、伤害/推塔、队内排名和连胜连败战局画像，优先调用
+`deepseek-flash`（复用 `DEEPSEEK_API_KEY` 与 `DOTA_CLASSIFIER_*`，4 秒超时，可设
+`CIRCLE_MATCH_LLM_COMMENT=0` 关闭）生成 1 句简短有梗的 Dota 阴阳短评；若接口超时、未配置
+或校验不通过，则无缝回退到本地 20 类战局梗库（含 3–4 / 5–7 / 8+ 连胜连败及连胜连败终结
+阶梯情绪）并避开最近 5 条重复句。文案只谈本局 Dota 表现，不涉及外貌、家人、现实生活或队友身份。
+
+首次启用会把当前可见比赛建立为基线，不会补推历史。状态保存在
+`data/circle-matches/state.json`；每场比赛按 `match_id` 去重，QQ 发送失败时保留待投递
+记录并自动重试。新对局会先查 OpenDota 比赛详情，缺失时回退到玩家 `recentMatches`；
+仍未入库时先发送一次短提示“圈哥本局已结束，详情暂未获取，获取后会在群内补发。”，
+之后指数退避，最长每 5 分钟重试，不会丢弃通知。详情补齐后再发送完整战绩。
+每次补齐详情都会在 journal 记录
+`endToSteamDetectedMs`、`steamToOpenDotaDetailMs` 和 `endToOpenDotaDetailMs`，
+分别表示“比赛结束到 Steam 发现”“Steam 发现到 OpenDota 可用”“比赛结束到 OpenDota 可用”。
+
+Steam Key 只从 `/etc/qq-dota-dsh.env` 的 `STEAM_API_KEY` 读取，不写入仓库和状态文件。
+需要指定单个群时设置 `CIRCLE_MATCH_QQ_GROUP_OPENID=<group_openid>`。默认轮询间隔为
+10 秒，约 8,640 次/天，低于 Steam 每天 100,000 次的条款额度；最低允许 5 秒。1 QPS
+虽然理论上仍在日额度内，但没有实际收益，且容易触发短期限流。
+
+本地只执行一轮检查、不发 QQ 消息：
+
+```bash
+npm run build
+npm run check:matches
+```
+
+部署前需要测量真实两源时差时，运行影子观察。它会持续写入独立的
+`data/circle-matches/shadow-state.json`，不读取或发送 QQ 群消息，只记录上述三个延迟指标：
+
+```bash
+npm run shadow:matches
+```
+
 ## 数据说明
 
 数据来自 OpenDota。OpenDota 是社区服务，原始数据来自 Valve WebAPI 并包含回放解析结果，不等同于 Valve 官方 SLA。输出会标记缓存时间和解析状态。
@@ -360,10 +414,12 @@ sudo cp deploy/qq-dota-circle-report.service /etc/systemd/system/
 sudo cp deploy/qq-dota-circle-report.timer /etc/systemd/system/
 sudo cp deploy/qq-dota-bilibili-live.service /etc/systemd/system/
 sudo cp deploy/qq-dota-bilibili-live.timer /etc/systemd/system/
+sudo cp deploy/qq-dota-circle-matches.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now qq-dota-dsh.service
 sudo systemctl enable --now qq-dota-circle-report.timer
 sudo systemctl enable --now qq-dota-bilibili-live.timer
+sudo systemctl enable --now qq-dota-circle-matches.service
 ```
 
 主服务使用 WebSocket 出站连接，不需要开放入站 HTTP 端口。安全组只应开放受限来源的

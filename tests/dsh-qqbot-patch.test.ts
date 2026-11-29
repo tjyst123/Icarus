@@ -438,17 +438,34 @@ test("keeps the production mention gate enabled", async () => {
   assert.match(profile, /^ {4}requireMention: true$/m);
 });
 
-test("documents live notifications, mention-all silence and master apologies", async () => {
+test("documents automatic notifications, mention-all silence and master apologies", async () => {
   const profile = await readFile(
     join(root, "dsh-profile/cordis.patch.yml"),
     "utf8",
   );
   assert.match(profile, /UID `4875349` 开播/);
+  assert.match(profile, /圈哥每完成一场公开 Dota 2 对局后/);
   assert.match(profile, /@全体成员/);
   assert.match(profile, /只回复一句简短认错/);
   assert.equal(
     profile.match(/只回复一句简短认错/g)?.length,
     2,
     "group and direct prompts must both include the apology rule",
+  );
+  assert.equal(
+    profile.match(/圈哥每完成一场公开 Dota 2 对局后/g)?.length,
+    2,
+    "group and direct prompts must both include match notifications",
+  );
+  assert.equal(
+    profile.match(/如果新比赛详情暂时不可用/g)?.length,
+    2,
+    "group and direct prompts must both include pending match notices",
+  );
+  assert.equal(
+    profile.match(/完整战绩末尾会按胜负自动附加一句轻微阴阳怪气的短评/g)
+      ?.length,
+    2,
+    "group and direct prompts must both include match comments",
   );
 });

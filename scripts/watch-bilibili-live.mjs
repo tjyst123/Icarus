@@ -1,9 +1,12 @@
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { loadQqGroupSessions } from "./lib/qq-groups.mjs";
+import {
+  createQqBot,
+  sendProactiveGroupText,
+} from "./lib/qq-delivery.mjs";
 
-const coreRoot = resolve(process.env.DOTA_AGENT_ROOT || "/opt/qq-dota-agent");
+const coreRoot = resolve(process.env.DOTA_AGENT_ROOT || process.cwd());
 const statePath = resolve(
   process.env.BILIBILI_STATE_FILE ||
     join(coreRoot, "data/bilibili-live/state.json"),
@@ -104,27 +107,13 @@ async function main() {
     return;
   }
 
-  const bot = new QQBot({
-    appId: requireEnv("QQBOT_APPID"),
-    appSecret: requireEnv("QQBOT_SECRET"),
-    transport: "websocket",
-    logger: console,
-  });
+  const bot = createQqBot();
   const results = [];
   const failures = [];
 
   for (const groupOpenid of pendingGroups) {
     try {
-      const groupState = await bot.api.get(
-        `/v2/groups/${encodeURIComponent(groupOpenid)}/bot_state`,
-      );
-      if (groupState?.allow_proactive_msg !== true) {
-        throw new Error("proactive messages are not enabled for the group");
-      }
-      await bot.sendText(
-        { scope: "group", targetId: groupOpenid },
-        message,
-      );
+      await sendProactiveGroupText(bot, groupOpenid, message);
       state.deliveries[groupOpenid] = {
         broadcastKey: status.broadcastKey,
         deliveredAt: new Date().toISOString(),
@@ -164,10 +153,4 @@ function parsePositiveInteger(value, name) {
     throw new Error(`${name} must be a positive integer`);
   }
   return parsed;
-}
-
-function requireEnv(name) {
-  const value = process.env[name];
-  if (!value) throw new Error(`${name} is not configured`);
-  return value;
 }

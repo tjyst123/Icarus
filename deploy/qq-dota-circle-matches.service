@@ -1,0 +1,33 @@
+[Unit]
+Description=Notify QQ groups after circle Dota matches
+After=network-online.target qq-dota-dsh.service
+Wants=network-online.target qq-dota-dsh.service
+
+[Service]
+Type=simple
+User=qqdota
+Group=qqdota
+WorkingDirectory=/opt/qq-dota-agent
+Environment=HOME=/var/lib/qq-dota-agent
+Environment=NODE_ENV=production
+Environment=PATH=/opt/node-v24.22.3-linux-x64/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DOTA_AGENT_ROOT=/opt/qq-dota-agent
+Environment=CIRCLE_ACCOUNT_ID=185012790
+Environment=CIRCLE_MATCH_DISPLAY_NAME=圈哥
+Environment=CIRCLE_MATCH_POLL_MS=10000
+Environment=DOTA_QQBOT_DATA_DIR=/var/lib/qq-dota-agent/.dsh-qqbot
+EnvironmentFile=/etc/qq-dota-dsh.env
+ExecStart=/opt/node-v24.22.3-linux-x64/bin/node /opt/qq-dota-agent/scripts/watch-circle-matches.mjs
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=20s
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/qq-dota-agent/data /var/lib/qq-dota-agent
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

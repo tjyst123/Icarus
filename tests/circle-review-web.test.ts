@@ -35,6 +35,7 @@ test("serves nickname login, period review pages and averaged scores", async () 
     directory,
     host: "127.0.0.1",
     port: 0,
+    now: () => now,
     staticDir: resolve(process.cwd(), "web/circle-review"),
   });
   const address = running.server.address();

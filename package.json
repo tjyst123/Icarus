@@ -23,7 +23,10 @@
     "smoke:live": "node scripts/live-check.mjs",
     "smoke:agent": "node scripts/live-agent-check.mjs",
     "report:circle": "node scripts/send-circle-ranking.mjs",
-    "check:bilibili": "node scripts/watch-bilibili-live.mjs --dry-run"
+    "check:bilibili": "node scripts/watch-bilibili-live.mjs --dry-run",
+    "check:matches": "node scripts/watch-circle-matches.mjs --dry-run",
+    "shadow:matches": "node scripts/watch-circle-matches.mjs --shadow",
+    "watch:matches": "node scripts/watch-circle-matches.mjs"
   },
   "dependencies": {
     "@tencent-connect/qqbot-nodejs": "1.0.6",
