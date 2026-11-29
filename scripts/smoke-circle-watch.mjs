@@ -75,6 +75,7 @@ let intentClassifierCalls = 0;
 let circleClassifierCalls = 0;
 let circleClassifierRequest;
 let circleJokeCalls = 0;
+const circleJokePrompts = [];
 const classifier = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -84,10 +85,12 @@ const classifier = createServer((request, response) => {
   request.on("end", () => {
     const requestBody = JSON.parse(body || "{}");
     const system = requestBody?.messages?.[0]?.content || "";
+    const userPrompt = String(requestBody?.messages?.[1]?.content || "");
     const jokeRequest = String(system).includes("Writing Humorous Content");
     const intentRequest = String(system).includes("圈榜");
     if (jokeRequest) {
       circleJokeCalls += 1;
+      circleJokePrompts.push(userPrompt);
     } else if (intentRequest) {
       intentClassifierCalls += 1;
     } else {
@@ -102,9 +105,7 @@ const classifier = createServer((request, response) => {
             message: {
               content: JSON.stringify(
                 jokeRequest
-                  ? String(requestBody?.messages?.[1]?.content).includes(
-                      "Produce 8 genuinely different",
-                    )
+                  ? userPrompt.includes("Produce 8 genuinely different")
                     ? {
                         candidates: [
                           {
@@ -427,6 +428,20 @@ try {
   assert.match(joke.joke, /圈哥/);
   assert.doesNotMatch(joke.joke, /圈黑 Top|圈白 Top|\d+ 分|素材核心/);
   assert.equal(circleJokeCalls, 2);
+  const repeatedJoke = await tools.get("dota_circle_joke").execute(
+    { period: "week" },
+    {
+      agent: { session: { header: { id: "smoke-session" } } },
+    },
+  );
+  assert.equal(repeatedJoke.hasData, true);
+  assert.equal(circleJokeCalls, 4);
+  const generationPrompts = circleJokePrompts.filter((prompt) =>
+    prompt.includes("Produce 8 genuinely different"),
+  );
+  assert.equal(generationPrompts.length, 2);
+  assert.match(generationPrompts[1], /Do not reuse the opening, anchor/);
+  assert.match(generationPrompts[1], /no more than 2 may use being caught/);
   const reviewLink = await tools
     .get("dota_circle_review_link")
     .execute(
