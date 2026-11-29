@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const run = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,14 +27,20 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     );
     await writeFile(
       join(gateway, "bootstrap.js"),
-      "export async function bootstrapGateway(ctx) {\n" +
+      "export async function bootstrapGateway(ctx, deps) {\n" +
+        "    const { bot, config, manager, logger, setupMiddlewares, resolveReplyTarget, replyLimiter, handleInbound } = deps;\n" +
         "    setupMiddlewares(bot, config, manager, logger);\n" +
         "    // ── 入站：经过中间件链后的消息交给 dsh agent ──\n" +
+        "    bot.on('message', async (mCtx) => {\n" +
+        "        const msg = mCtx.message;\n" +
+        "        await handleInbound(mCtx, manager, config, logger);\n" +
+        "    });\n" +
         "}\n",
     );
     await writeFile(
       join(gateway, "middleware-setup.js"),
-      "export function setupMiddlewares(bot, config, manager, logger) {\n" +
+      "const mention = async (_ctx, next) => next();\n" +
+        "export function setupMiddlewares(bot, config, manager, logger) {\n" +
         "    // 4. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文\n" +
         "    bot.use(mention);\n" +
         "}\n",
@@ -64,15 +70,190 @@ test("patches reviewed dsh-qqbot ingress and verifies it idempotently", async ()
     ]);
     assert.match(bootstrap, /setupMiddlewares\(bot, config, manager, logger, ctx\)/);
     assert.match(bootstrap, /qq group gateway event/);
+    assert.match(bootstrap, /\[qq-dota-mention-ack\]/);
+    assert.match(bootstrap, /已经接收到消息，正在处理，请稍后/);
+    assert.ok(
+      bootstrap.indexOf("[qq-dota-mention-ack]") <
+        bootstrap.indexOf("await handleInbound(mCtx, manager, config, logger);"),
+      "mention ack must run before handleInbound",
+    );
     assert.match(middleware, /dshCtx\.waterfall\('qqbot\/group-message'/);
     assert.match(middleware, /circle watch ingress message/);
+    assert.match(middleware, /\[qq-dota-ignore-at-all\]/);
+    assert.match(middleware, /mention\?\.scope === 'all'/);
+    assert.match(middleware, /ctx\.stop\('mention-all'\)/);
     assert.match(sdkBot, /qq-dota\.circle-watch\.ingest/);
     assert.match(middleware, /await next\(\);/);
+    assert.ok(
+      middleware.indexOf("[qq-dota-ignore-at-all]") <
+        middleware.indexOf("qqbot/group-message"),
+      "mention-all guard must run before circle ingress",
+    );
     assert.ok(
       middleware.indexOf("qqbot/group-message") <
         middleware.indexOf("bot.use(mention);"),
       "circle ingest must run before the mention gate",
     );
+
+    const { setupMiddlewares } = await import(
+      `${pathToFileURL(join(gateway, "middleware-setup.js")).href}?test=${Date.now()}`
+    );
+    const middlewareChain: Array<
+      (ctx: any, next: () => Promise<void>) => Promise<void>
+    > = [];
+    setupMiddlewares(
+      {
+        use: (handler: (typeof middlewareChain)[number]) =>
+          middlewareChain.push(handler),
+      },
+      {},
+      {},
+      { info() {}, warn() {} },
+      { waterfall: async () => undefined },
+    );
+    assert.ok(middlewareChain.length >= 2);
+
+    let mentionAllNext = false;
+    let mentionAllStop = "";
+    await middlewareChain[0]!(
+      {
+        message: {
+          kind: "group",
+          messageId: "all-message",
+          content: "看这个",
+          mentions: [{ scope: "all" }, { scope: "single", is_you: true }],
+        },
+        stop(reason: string) {
+          mentionAllStop = reason;
+        },
+      },
+      async () => {
+        mentionAllNext = true;
+      },
+    );
+    assert.equal(mentionAllNext, false);
+    assert.equal(mentionAllStop, "mention-all");
+
+    let textualMentionAllNext = false;
+    let textualMentionAllStop = "";
+    await middlewareChain[0]!(
+      {
+        message: {
+          kind: "group",
+          messageId: "textual-all-message",
+          content: "@全体成员 看这个",
+          mentions: [],
+        },
+        stop(reason: string) {
+          textualMentionAllStop = reason;
+        },
+      },
+      async () => {
+        textualMentionAllNext = true;
+      },
+    );
+    assert.equal(textualMentionAllNext, false);
+    assert.equal(textualMentionAllStop, "mention-all");
+
+    let singleMentionNext = false;
+    await middlewareChain[0]!(
+      {
+        message: {
+          kind: "group",
+          messageId: "single-message",
+          content: "<@bot> 帮我看看",
+          mentions: [{ scope: "single", is_you: true }],
+        },
+        stop() {},
+      },
+      async () => {
+        singleMentionNext = true;
+      },
+    );
+    assert.equal(singleMentionNext, true);
+
+    const { bootstrapGateway } = await import(
+      `${pathToFileURL(join(gateway, "bootstrap.js")).href}?test=${Date.now()}`
+    );
+    const messageListeners: Array<(mCtx: any) => Promise<void>> = [];
+    const callOrder: string[] = [];
+    let failNextSendText = false;
+    const warnings: string[] = [];
+    await bootstrapGateway(
+      {},
+      {
+        bot: {
+          on(event: string, listener: (mCtx: any) => Promise<void>) {
+            if (event === "message") messageListeners.push(listener);
+          },
+          async sendText(target: any, content: string) {
+            if (failNextSendText) {
+              failNextSendText = false;
+              throw new Error("temporary network error");
+            }
+            callOrder.push(`ack:${target.scope}:${target.msgId}:${content}`);
+          },
+        },
+        config: {},
+        manager: {},
+        logger: {
+          info() {},
+          warn(message: string) {
+            warnings.push(message);
+          },
+        },
+        setupMiddlewares() {},
+        resolveReplyTarget(target: any) {
+          return target;
+        },
+        replyLimiter: {},
+        async handleInbound(mCtx: any) {
+          callOrder.push(`inbound:${mCtx.message.messageId}`);
+        },
+      },
+    );
+    assert.equal(messageListeners.length, 1);
+
+    await messageListeners[0]!({
+      message: {
+        kind: "group",
+        messageId: "group-at-1",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        mentions: [{ scope: "single", is_you: true }],
+      },
+      state: { mention: { wasMentioned: true } },
+      replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-1" },
+    });
+    assert.deepEqual(callOrder, [
+      "ack:group:group-at-1:已经接收到消息，正在处理，请稍后",
+      "inbound:group-at-1",
+    ]);
+
+    callOrder.length = 0;
+    await messageListeners[0]!({
+      message: {
+        kind: "c2c",
+        messageId: "c2c-1",
+        rawEventType: "C2C_MESSAGE_CREATE",
+      },
+      state: {},
+      replyTarget: { scope: "c2c", targetId: "u1", msgId: "c2c-1" },
+    });
+    assert.deepEqual(callOrder, ["inbound:c2c-1"]);
+
+    callOrder.length = 0;
+    failNextSendText = true;
+    await messageListeners[0]!({
+      message: {
+        kind: "group",
+        messageId: "group-at-2",
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+      },
+      state: { mention: { wasMentioned: true } },
+      replyTarget: { scope: "group", targetId: "g1", msgId: "group-at-2" },
+    });
+    assert.deepEqual(callOrder, ["inbound:group-at-2"]);
+    assert.equal(warnings.length, 1);
 
     await run(process.execPath, [script, "--package", directory, "--check"]);
     await run(process.execPath, [script, "--package", directory]);
@@ -92,4 +273,19 @@ test("keeps the production mention gate enabled", async () => {
     "utf8",
   );
   assert.match(profile, /^ {4}requireMention: true$/m);
+});
+
+test("documents live notifications, mention-all silence and master apologies", async () => {
+  const profile = await readFile(
+    join(root, "dsh-profile/cordis.patch.yml"),
+    "utf8",
+  );
+  assert.match(profile, /UID `4875349` 开播/);
+  assert.match(profile, /@全体成员/);
+  assert.match(profile, /只回复一句简短认错/);
+  assert.equal(
+    profile.match(/只回复一句简短认错/g)?.length,
+    2,
+    "group and direct prompts must both include the apology rule",
+  );
 });

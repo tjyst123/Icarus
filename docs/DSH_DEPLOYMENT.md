@@ -39,6 +39,9 @@ QQ 群
 - 群历史 10 条，闲置 30 分钟回收
 - 关闭 shell、文件、Web、子 Agent 和工作流工具
 - 群消息不流式，私聊可流式
+- 群聊中 `@机器人` 的有效请求（经过 `@全体` 拦截、访问控制、mention gate、限流与斜杠命令之后）
+  会先通过被动回复立即返回“已经接收到消息，正在处理，请稍后”，再执行 Agent 并推送最终结果；
+  发送失败只记告警，不阻断后续处理
 - 群聊和私聊统一使用 `dsh-profile/SOUL.MD` 中的中性 Dota 助手提示词，不进行角色扮演
 - 管理员 OpenID 可通过 `QQBOT_MASTER_OPENIDS` 配置，跳过意图门禁并注入可信管理员标记
 - Dota 数据分析工具成功后调用 `concludeTurn()` 结束本轮，QQ 只收到自动生成的 PNG；
@@ -181,9 +184,10 @@ Top 20 版本首次启动时会读取同目录最新 `circle-watch.sqlite.pre-ag
 
 圈哥笑话通过 `dota_circle_joke` 读取当前群的圈黑、圈白各最多 10 条言论，再由当前主
 Agent 原样输出。工具直接加载 MIT 许可的 `writing-humorous-content` 原版 skill 和完整
-playbook，由模型先生成多条不同机制的候选，再执行一次编辑选择；主 Agent 不重写成品。
-默认使用今年已有记录，也可以指定本周或本月。该功能只输出文本，不生成 PNG；素材、
-候选和分值不会展示给群成员。Skill 来源见
+playbook，先打散素材顺序并按不同 Dota 行为域与幽默机制生成结构化候选，经代码级相似度与
+近期角度防重复筛选后，结合本群素材执行一次编辑选择（编辑失败时自动回退最优新鲜候选）；主
+Agent 不重写成品。默认使用今年已有记录（为空时自动回退全部历史），也可以指定本周、本月或
+全部历史。该功能只输出文本，不生成 PNG；素材、候选和分值不会展示给群成员。Skill 来源见
 [SOURCE.md](../dsh-plugin/skills/vendor/writing-humorous-content/SOURCE.md)。
 运行时继续使用 `deepseek-flash`，当前对应 DeepSeek-V4.1-Flash-1017；没有切换到版本更早的
 DeepSeek-V4-Pro-0813。

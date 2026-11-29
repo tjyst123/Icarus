@@ -119,6 +119,34 @@ function patchBootstrap(source) {
       "bootstrap inbound anchor",
     );
   }
+
+  const ackMarker = "// [qq-dota-mention-ack]";
+  if (!next.includes(ackMarker)) {
+    const inboundCall =
+      "        await handleInbound(mCtx, manager, config, logger);";
+    const ackHook = `        ${ackMarker}
+        const groupMentioned = msg.kind === 'group' && (
+            mCtx.state?.mention?.wasMentioned === true
+            || msg.rawEventType === 'GROUP_AT_MESSAGE_CREATE'
+            || (Array.isArray(msg.mentions) && msg.mentions.some((mention) => mention?.is_you === true))
+        );
+        if (groupMentioned) {
+            try {
+                const ackTarget = resolveReplyTarget(mCtx.replyTarget, replyLimiter, false);
+                await bot.sendText(ackTarget, '已经接收到消息，正在处理，请稍后');
+            }
+            catch (ackErr) {
+                logger.warn(\`im-qqbot: group ack failed: \${ackErr instanceof Error ? ackErr.message : String(ackErr)}\`);
+            }
+        }
+${inboundCall}`;
+    next = replaceOnce(
+      next,
+      inboundCall,
+      ackHook,
+      "bootstrap handleInbound anchor",
+    );
+  }
   return next;
 }
 
@@ -189,6 +217,35 @@ function patchMiddlewares(source) {
       insertionPoint,
       `${hook}\n${insertionPoint}`,
       "middleware insertion point",
+    );
+  }
+
+  const mentionAllMarker = "// [qq-dota-ignore-at-all]";
+  if (!next.includes(mentionAllMarker)) {
+    const guardAnchor =
+      "    // Circle watch ingress runs after access control and before the @ mention gate.";
+    const guard = `
+    ${mentionAllMarker}
+    bot.use(async (ctx, next) => {
+        if (ctx.message.kind !== 'group') {
+            return next();
+        }
+        const mentionsAll = Array.isArray(ctx.message.mentions)
+            && ctx.message.mentions.some((mention) => mention?.scope === 'all');
+        const content = typeof ctx.message.content === 'string' ? ctx.message.content : '';
+        const textualMentionAll = /@全体(?:成员)?|@所有人|<@all>|<@everyone>/i.test(content);
+        if (!mentionsAll && !textualMentionAll) {
+            return next();
+        }
+        logger.info(\`im-qqbot: ignore group message mentioning all id=\${ctx.message.messageId}\`);
+        ctx.stop('mention-all');
+    });
+`;
+    next = replaceOnce(
+      next,
+      guardAnchor,
+      `${guard}\n${guardAnchor}`,
+      "middleware mention-all guard anchor",
     );
   }
   return next;

@@ -30,6 +30,9 @@ Icarus 是一个 QQ 群 Dota 2 数据分析机器人。它通过腾讯官方 QQ 
 - 言论榜单：按本周、本月、今年统计圈黑榜和圈白榜，逐条展示用户与原始发言，输出
   Markdown 与 1600 像素宽 PNG。
 - 自动榜单：周一、每月第一天、每年第一天 09:00 主动发送刚结束周期的对应榜单。
+- 开播通知：圈哥（B 站 UID `4875349`）开播后，主动向 QQ 群发送直播标题和直播间链接。
+- Agent 能力说明包含开播自动通知；群消息包含 `@全体成员` 或 `@所有人` 时静默忽略。
+- 管理员直接辱骂机器人时，只回复一句简短认错，不争辩、不解释且不调用工具。
 - 比赛查询：结果、阵容、选手数据、经济/经验曲线和关键差距。
 - 支持 Dota Account ID 和 SteamID64。
 - 支持 OpenDota API Key、Mihomo HTTP/SOCKS5 代理和磁盘缓存。
@@ -115,6 +118,8 @@ OpenDota 联调可通过 `OPENDOTA_PROXY_URL`、`HTTPS_PROXY` 或 `HTTP_PROXY` �
 ```
 
 原生斜杠命令由 QQ 插件直接处理；自然语言请求由 DSH Agent 处理。
+群聊 `@机器人` 触发自然语言请求时，网关会先立即被动回复“已经接收到消息，正在处理，请稍后”，
+待工具与模型处理完成后再推送最终文本或长图结果（`@全体成员` 与原生斜杠命令不触发该提示）。
 账号和比赛分析会自动生成 PNG，并在本轮回复后发送。
 
 生涯和搭档请求示例：
@@ -131,11 +136,12 @@ OpenDota 联调可通过 `OPENDOTA_PROXY_URL`、`HTTPS_PROXY` 或 `HTTP_PROXY` �
 @机器人 给我圈榜人工评审网页
 ```
 
-圈哥笑话默认参考今年已有的圈黑、圈白各最多 10 条言论；也可以指定本周或本月。生成的
-是虚构 Dota 群聊短梗。工具直接加载 MIT 许可的
+圈哥笑话默认参考今年已有的圈黑、圈白各最多 10 条言论（今年尚无记录时自动回退全部历史），
+也可以指定本周、本月或全部历史。生成的是虚构 Dota 群聊短梗。工具直接加载 MIT 许可的
 [writing-humorous-content](dsh-plugin/skills/vendor/writing-humorous-content/SKILL.md) 原版
-skill 和完整 playbook：模型先生成多条不同机制的候选，再由同 skill 编辑为一个成品，主
-Agent 原样输出，不做二次润色。不会把群里的评价当作真实战绩或点名发言群友。
+skill 和完整 playbook：先打散本群 Top 10 素材顺序，按不同 Dota 行为域与幽默机制生成结构化
+候选，经相似度与近期角度去重后再结合本群素材编辑为一个成品，主 Agent 原样输出，不做二次润色。
+不会把群里的评价当作真实战绩或点名发言群友。
 
 圈榜人工评审在独立网页完成，QQ 只返回一条群专属入口链接。群友首次进入时填写群内
 昵称；页面支持周期和分类筛选、列表评审、逐条评审及快捷键。同一昵称在同群内不能重复，
@@ -162,6 +168,33 @@ Agent 原样输出，不做二次润色。不会把群里的评价当作真实�
 定时任务通过 SQLite `scheduled_delivery` 表保证每个群、每个周期只发送一次。它独立于 QQ
 消息入站和 `requireMention: true` 门控，不会让机器人在群友聊天时逐条回复。
 QQ 机器人资料页还必须允许主动消息，否则发送会失败且不会标记为已发送。
+
+## 开播通知
+
+`qq-dota-bilibili-live.timer` 每分钟直接请求 B 站公开直播接口，检查圈哥 UID
+`4875349` 的直播状态。首次发现新一场开播时，机器人向已建立 DSH 会话的 QQ 群发送：
+
+```text
+圈哥开播了！
+直播标题：<直播间标题>
+直播间：https://live.bilibili.com/<room_id>
+```
+
+开播场次按房间和 B 站开播时间去重，同一场不会每分钟重复发送；检测到停播后，下一场
+会重新通知。投递状态保存在 `data/bilibili-live/state.json`，只有 QQ 发送成功后才记录
+已通知，失败时下一分钟自动重试。需要用单个群接收时，在 `/etc/qq-dota-dsh.env` 设置
+`BILIBILI_QQ_GROUP_OPENID=<group_openid>`。
+
+这里不依赖 B 站开放平台长连或 Webhook：官方直播实时能力要求开发者权限、主播授权，
+并单独报备审核；对单个 UID 来说，每分钟一次的小型公开接口请求更简单，也不需要常驻
+连接、心跳和公网回调端点。
+
+本地只检查直播状态、不发群消息：
+
+```bash
+npm run build
+npm run check:bilibili
+```
 
 主人 OpenID 获取：
 
@@ -321,9 +354,12 @@ sudo -u qqdota /opt/node-v24.22.3-linux-x64/bin/node \
 sudo cp deploy/qq-dota-dsh.service /etc/systemd/system/
 sudo cp deploy/qq-dota-circle-report.service /etc/systemd/system/
 sudo cp deploy/qq-dota-circle-report.timer /etc/systemd/system/
+sudo cp deploy/qq-dota-bilibili-live.service /etc/systemd/system/
+sudo cp deploy/qq-dota-bilibili-live.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now qq-dota-dsh.service
 sudo systemctl enable --now qq-dota-circle-report.timer
+sudo systemctl enable --now qq-dota-bilibili-live.timer
 ```
 
 主服务使用 WebSocket 出站连接，不需要开放入站 HTTP 端口。安全组只应开放受限来源的
@@ -334,6 +370,7 @@ SSH。运行数据保存在 `/opt/qq-dota-agent/data`，SQLite 使用 WAL 模式
 ```bash
 systemctl status qq-dota-dsh.service
 systemctl status qq-dota-circle-report.timer
+systemctl status qq-dota-bilibili-live.timer
 journalctl -u qq-dota-dsh.service -n 200 --no-pager
 sudo -u qqdota test -r /etc/qq-dota-dsh.env && echo env-ok
 ```

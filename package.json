@@ -22,7 +22,8 @@
     "smoke:opendota": "tsx scripts/smoke-opendota.ts",
     "smoke:live": "node scripts/live-check.mjs",
     "smoke:agent": "node scripts/live-agent-check.mjs",
-    "report:circle": "node scripts/send-circle-ranking.mjs"
+    "report:circle": "node scripts/send-circle-ranking.mjs",
+    "check:bilibili": "node scripts/watch-bilibili-live.mjs --dry-run"
   },
   "dependencies": {
     "@tencent-connect/qqbot-nodejs": "1.0.6",

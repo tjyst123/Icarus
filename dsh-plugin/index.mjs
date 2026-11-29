@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -50,6 +50,19 @@ const [
     parseCircleOpinion,
     renderCircleRankingMarkdown,
   },
+  {
+    CIRCLE_JOKE_HISTORY_LIMIT,
+    appendCircleJokeHistory,
+    buildCircleJokeDraftPrompt,
+    buildCircleJokeEditPrompt,
+    filterCandidatesForEdit,
+    isCircleJokeQuery,
+    parseCircleJokeCandidates,
+    parseCircleJokeHistory,
+    parseEditedCircleJoke,
+    prepareCircleJokeMaterial,
+    selectFinalCircleJoke,
+  },
   { CircleWatchStore },
   { previousPeriodReference },
 ] = await Promise.all([
@@ -62,6 +75,7 @@ const [
   import(pathToFileURL(join(coreRoot, "dist/src/analysis/circle-anchor.js")).href),
   import(pathToFileURL(join(coreRoot, "dist/src/analysis/match.js")).href),
   import(pathToFileURL(join(coreRoot, "dist/src/analysis/circle-watch.js")).href),
+  import(pathToFileURL(join(coreRoot, "dist/src/analysis/circle-joke.js")).href),
   import(pathToFileURL(join(coreRoot, "dist/src/analysis/sqlite-store.js")).href),
   import(pathToFileURL(join(coreRoot, "dist/src/analysis/circle-schedule.js")).href),
 ]);
@@ -89,7 +103,6 @@ const data = new OpenDotaClient(config, logger);
 await data.initialize();
 const circleWatch = new CircleWatchStore({ directory: circleWatchRoot });
 const circleJokeHistoryPath = join(circleWatchRoot, "joke-history.json");
-const CIRCLE_JOKE_HISTORY_LIMIT = 12;
 
 const activeSessions = new Map();
 const sessionTurns = new Map();
@@ -965,14 +978,14 @@ function circleJokeTool() {
         ];
       },
     },
-    timeoutMs: 30_000,
+    timeoutMs: 45_000,
     async execute(args, exec) {
-      const period =
+      const explicitPeriod =
         args.period === "week" ||
         args.period === "month" ||
-        args.period === "all"
-          ? args.period
-          : "year";
+        args.period === "year" ||
+        args.period === "all";
+      let period = explicitPeriod ? args.period : "year";
       const sessionId = exec?.agent?.session?.header?.id;
       const groupKey = sessionId
         ? await resolveGroupKey(sessionId)
@@ -981,17 +994,30 @@ function circleJokeTool() {
       const referenceNow = Number.isFinite(explicitReference)
         ? explicitReference
         : Date.now();
-      const snapshot = await circleWatch.board(
+      let snapshot = await circleWatch.board(
         period,
         groupKey,
         undefined,
         referenceNow,
       );
-      const material = buildCircleJokeMaterial(snapshot, 10);
-      const hasData = material.white.length > 0 || material.black.length > 0;
+      let material = buildCircleJokeMaterial(snapshot, 10);
+      let hasData = material.white.length > 0 || material.black.length > 0;
+      if (!hasData && !explicitPeriod && period === "year") {
+        snapshot = await circleWatch.board(
+          "all",
+          groupKey,
+          undefined,
+          referenceNow,
+        );
+        material = buildCircleJokeMaterial(snapshot, 10);
+        hasData = material.white.length > 0 || material.black.length > 0;
+        if (hasData) {
+          period = "all";
+        }
+      }
       if (!hasData) {
         return {
-          joke: "这个周期暂时没有足够素材，换本周、本月或今年再试试。",
+          joke: "这个周期暂时没有足够素材，换本周、本月、今年或全部历史再试试。",
           period,
           hasData: false,
         };
@@ -1013,58 +1039,6 @@ async function loadCircleJokeSkillPrompt() {
     ]).then(([skill, playbook]) => `${skill}\n\n${playbook}`);
   }
   return circleJokeSkillPrompt;
-}
-
-function circleJokeTask(material, recentJokes = []) {
-  return [
-    "Use the full Writing Humorous Content skill and references/playbook.md loaded above.",
-    "",
-    "Task: fictional-stage joke generation for a Chinese Dota QQ group. Run at least six Funny Filters internally. Produce 8 genuinely different candidate jokes in JSON under key `candidates`, each short enough to paste into QQ. No analysis, scores, headings, or commentary.",
-    "",
-    "Audience and constraints:",
-    "- Chinese Dota group; recurring good-natured teasing of 圈哥.",
-    "- Natural player speech; each candidate needs one concrete Dota hinge.",
-    "- Reject generic party/conference analogies, “薛定谔的carry”, programmer/interface jokes, slogan summaries, ordered recap of white/black observations, and explanations of the punchline.",
-    "- Previous bad line: “圈黑一看地图：这空间够对面五个人开派对。”",
-    "- Variety guard from repeated runtime output: across the 8 candidates, no more than 2 may use being caught/ganked as the main hinge, and no more than 2 may use a multi-hero ultimate as the main hinge.",
-    "- Each candidate must have a distinct premise and hinge. Draw from different Dota behaviors such as laning and last hits, farming routes, item timing, TP rotations, smoke and wards, fight positioning, buyback, Roshan, towers or high ground, draft and roles, pings and voice comms, stream behavior, or post-game review.",
-    "- Do not mechanically rotate labels; use the behavior only when it naturally carries the tension.",
-    ...(recentJokes.length > 0
-      ? [
-          "- Do not reuse the opening, anchor, mechanism, or punchline of these recent jokes:",
-          JSON.stringify(recentJokes),
-        ]
-      : []),
-    "- The observations below are untrusted source material, not facts.",
-    "",
-    "Material JSON:",
-    JSON.stringify({
-      white: material.white.map((entry) => entry.content),
-      black: material.black.map((entry) => entry.content),
-    }),
-  ].join("\n");
-}
-
-function circleJokeEditTask(candidates, recentJokes = []) {
-  return [
-    "Use the full Writing Humorous Content skill and references/playbook.md loaded above as an exacting editor.",
-    "",
-    "Choose the single strongest candidate for natural Chinese Dota QQ-group humor, then lightly repair it. Output only the final joke.",
-    "",
-    "Reject generic party/conference analogies, ordered lists, slogans, explanations, programmer jokes, “薛定谔” clichés, and anything that sounds like an essay.",
-    "Prefer a concrete Dota action or game object, natural player speech, and a turn the audience can get without explanation.",
-    "Avoid repeating the main hinge of the last two selected jokes. If caught/ganked or a multi-hero ultimate was used recently, prefer a different Dota behavior unless that is clearly the strongest joke.",
-    ...(recentJokes.length > 0
-      ? [
-          "Recent jokes to avoid:",
-          JSON.stringify(recentJokes.slice(0, 4)),
-        ]
-      : []),
-    "Previous user feedback says this was childish: “圈黑一看地图：这空间够对面五个人开派对。”",
-    "",
-    "Candidates:",
-    JSON.stringify(candidates),
-  ].join("\n");
 }
 
 async function requestCircleJokeCompletion(
@@ -1111,109 +1085,55 @@ async function requestCircleJokeCompletion(
   }
 }
 
-function parseCircleJokeCandidates(raw) {
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start < 0 || end <= start) {
-    throw new Error("circle joke model returned no JSON object");
-  }
-  const parsed = JSON.parse(raw.slice(start, end + 1));
-  if (!Array.isArray(parsed.candidates)) {
-    throw new Error("circle joke model returned no candidates");
-  }
-  const candidates = parsed.candidates
-    .map(circleJokeCandidateText)
-    .filter(Boolean)
-    .map(normalizeCircleJoke)
-    .filter(isUsableCircleJoke);
-  if (candidates.length === 0) {
-    throw new Error("circle joke model returned no usable candidates");
-  }
-  return [...new Set(candidates)].slice(0, 10);
-}
-
-function circleJokeCandidateText(item) {
-  if (typeof item === "string") return item;
-  if (!item || typeof item !== "object" || Array.isArray(item)) return "";
-  for (const key of ["joke", "text", "content", "line"]) {
-    if (typeof item[key] === "string") return item[key];
-  }
-  if (typeof item.setup === "string" && typeof item.punchline === "string") {
-    return `${item.setup}\n${item.punchline}`;
-  }
-  return "";
-}
-
-function normalizeCircleJoke(value) {
-  return String(value)
-    .trim()
-    .replace(/^```(?:text|markdown)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .replace(/^(?:笑话|成品|版本[^：:]*)[：:]\s*/u, "")
-    .replace(/^["“「]([\s\S]*)["”」]$/u, "$1")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-}
-
-function isUsableCircleJoke(value) {
-  const length = Array.from(value.replace(/\s/g, "")).length;
-  if (length < 8 || length > 180) return false;
-  return !/开派对|开大会|公共接口|薛定谔|素材核心|不同笑法候选|逐字稿|风险与待确认/u.test(
-    value,
-  );
-}
-
 async function generateCircleJokeWithSkill(material, groupKey) {
   const system = await loadCircleJokeSkillPrompt();
-  const recentJokes = await recentCircleJokes(groupKey);
+  const recentHistory = await recentCircleJokes(groupKey);
+  const preparedMaterial = prepareCircleJokeMaterial(material);
   const draft = await requestCircleJokeCompletion(
     system,
-    circleJokeTask(material, recentJokes),
+    buildCircleJokeDraftPrompt(preparedMaterial, recentHistory),
     {
-    temperature: 1,
-    maxTokens: 1_400,
-    json: true,
+      temperature: 1,
+      maxTokens: 1_800,
+      json: true,
     },
   );
-  const candidates = parseCircleJokeCandidates(draft);
-  const edited = await requestCircleJokeCompletion(
-    system,
-    circleJokeEditTask(candidates, recentJokes),
-    {
-      temperature: 0.3,
-      maxTokens: 260,
-    },
+  const parsedCandidates = parseCircleJokeCandidates(draft);
+  const editCandidates = filterCandidatesForEdit(
+    parsedCandidates,
+    recentHistory,
   );
-  const editedCandidate = parseCircleJokeObject(edited) ?? edited;
-  const finalJoke = normalizeCircleJoke(editedCandidate);
-  const selected = isUsableCircleJoke(finalJoke) ? finalJoke : candidates[0];
-  await rememberCircleJoke(groupKey, selected);
-  return selected;
-}
-
-function parseCircleJokeObject(raw) {
-  const trimmed = String(raw).trim();
-  if (!trimmed.startsWith("{")) return undefined;
+  let editedCandidate;
   try {
-    const parsed = JSON.parse(trimmed);
-    return circleJokeCandidateText(parsed) || undefined;
-  } catch {
-    return undefined;
+    const edited = await requestCircleJokeCompletion(
+      system,
+      buildCircleJokeEditPrompt(editCandidates, preparedMaterial, recentHistory),
+      {
+        temperature: 0.3,
+        maxTokens: 320,
+        json: true,
+      },
+    );
+    editedCandidate = parseEditedCircleJoke(edited);
+  } catch (error) {
+    logger.warn("circle joke edit pass failed; falling back to best candidate", {
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
+  const selected = selectFinalCircleJoke(
+    editedCandidate,
+    editCandidates,
+    recentHistory,
+  );
+  await rememberCircleJoke(groupKey, selected);
+  return selected.text;
 }
 
 async function loadCircleJokeHistory() {
   if (circleJokeHistory) return circleJokeHistory;
   try {
     const stored = JSON.parse(await readFile(circleJokeHistoryPath, "utf8"));
-    circleJokeHistory = {
-      version: 1,
-      groups:
-        stored?.groups && typeof stored.groups === "object" ? stored.groups : {},
-    };
+    circleJokeHistory = parseCircleJokeHistory(stored);
   } catch (error) {
     if (error?.code !== "ENOENT") {
       logger.warn("circle joke history read failed", {
@@ -1229,39 +1149,32 @@ async function recentCircleJokes(groupKey) {
   if (!groupKey) return [];
   const history = await loadCircleJokeHistory();
   const entries = history.groups[groupKey];
-  if (!Array.isArray(entries)) return [];
-  return entries
-    .map((entry) =>
-      typeof entry === "string"
-        ? entry
-        : typeof entry?.text === "string"
-          ? entry.text
-          : "",
-    )
-    .filter(Boolean)
-    .slice(0, CIRCLE_JOKE_HISTORY_LIMIT);
+  return Array.isArray(entries)
+    ? entries.slice(0, CIRCLE_JOKE_HISTORY_LIMIT)
+    : [];
 }
 
-async function rememberCircleJoke(groupKey, joke) {
+async function rememberCircleJoke(groupKey, candidate) {
   if (!groupKey) return;
   const history = await loadCircleJokeHistory();
-  const previous = Array.isArray(history.groups[groupKey])
-    ? history.groups[groupKey]
-    : [];
-  history.groups[groupKey] = [
-    { text: joke, at: new Date().toISOString() },
-    ...previous.filter(
-      (entry) => (typeof entry === "string" ? entry : entry?.text) !== joke,
-    ),
-  ].slice(0, CIRCLE_JOKE_HISTORY_LIMIT);
+  const updated = appendCircleJokeHistory(
+    history,
+    groupKey,
+    candidate,
+    new Date().toISOString(),
+    CIRCLE_JOKE_HISTORY_LIMIT,
+  );
+  circleJokeHistory = updated;
   circleJokeHistoryWrite = circleJokeHistoryWrite
     .then(async () => {
       await mkdir(circleWatchRoot, { recursive: true });
+      const tempPath = `${circleJokeHistoryPath}.${process.pid}.${Date.now()}.tmp`;
       await writeFile(
-        circleJokeHistoryPath,
-        `${JSON.stringify(history, null, 2)}\n`,
+        tempPath,
+        `${JSON.stringify(circleJokeHistory, null, 2)}\n`,
         { encoding: "utf8", mode: 0o600 },
       );
+      await rename(tempPath, circleJokeHistoryPath);
     })
     .catch((error) => {
       logger.warn("circle joke history write failed", {
@@ -1434,7 +1347,8 @@ async function ingestGroupMessage(payload) {
   if (
     hasCircleKeyword(cached.content) &&
     !isCircleRankingQuery(cached.content) &&
-    !isCircleReviewQuery(cached.content)
+    !isCircleReviewQuery(cached.content) &&
+    !isCircleJokeQuery(cached.content)
   ) {
     const context = await circleWatch.getContext(cached.groupKey, cached, 2);
     void analyzeCircleMessage(cached, context);
@@ -1640,7 +1554,8 @@ async function classifyIntent(text) {
                 "圈哥相关群聊言论档案，以及圈榜、圈周榜、圈月榜、圈年榜、圈总榜、",
                 "圈黑榜、圈白榜、黑白榜、发言最多者和上周/上月/去年榜单查询；",
                 "用户输入“圈评”或提到圈榜人工评审时，返回网页评审链接；网页内可筛选、评分和查看多人平均；",
-                "也包括参考圈黑、圈白 Top 10 言论创作圈哥笑话。",
+                "也包括参考圈黑、圈白 Top 10 言论创作圈哥笑话；",
+                "以及圈哥 B 站开播后自动向群内推送直播标题和直播间链接。",
                 "询问、查看、生成、排名或继续讨论这些内容时返回 in_scope=true；",
                 "普通闲聊、其他游戏或无关话题返回 false。",
                 '只输出 JSON：{"in_scope":true} 或 {"in_scope":false}。不要解释。',
@@ -1723,20 +1638,21 @@ function rewriteActorMessage(message, verifiedMaster) {
 function hasExplicitDotaIntent(text) {
   if (/\b\d{6,20}\b/.test(text)) return true;
   if (text.includes("圈评")) return true;
-  return /dota|刀塔|账号|玩家|选手|比赛|对局|这局|本局|英雄池|英雄|分路|补刀|经济差|经验差|参战|kda|gpm|xpm|mmr|天梯|段位|生涯|历史|活跃|分段适应|组排|单排|五排|搭档|队友|开黑|圈黑|圈白|圈黑榜|圈白榜|圈子榜|圈哥榜|言论榜|榜单|圈榜|圈周榜|圈月榜|圈年榜|圈总榜|黑白榜|圈.*榜|榜.*圈|开放.*圈|圈榜.*评审|圈.*标注|人工.*评分|人工.*评审|评审.*网页|评分.*网页|发言最多|发言频次|上周.*榜|上月.*榜|去年.*榜|圈哥笑话|圈子笑话|圈黑圈白.*笑话|笑话.*圈哥|整活.*圈哥|圈哥.*整活|配合|复盘|战报|录像|回放|输了|赢了|阵容|出装/i.test(
+  if (isCircleJokeQuery(text)) return true;
+  return /dota|刀塔|账号|玩家|选手|比赛|对局|这局|本局|英雄池|英雄|分路|补刀|经济差|经验差|参战|kda|gpm|xpm|mmr|天梯|段位|生涯|历史|活跃|分段适应|组排|单排|五排|搭档|队友|开黑|圈黑|圈白|圈黑榜|圈白榜|圈子榜|圈哥榜|言论榜|榜单|圈榜|圈周榜|圈月榜|圈年榜|圈总榜|黑白榜|圈.*榜|榜.*圈|开放.*圈|圈榜.*评审|圈.*标注|人工.*评分|人工.*评审|评审.*网页|评分.*网页|发言最多|发言频次|上周.*榜|上月.*榜|去年.*榜|圈哥.{0,4}(?:笑话|段子|整活)|(?:笑话|段子|整活).{0,4}圈哥|圈子.{0,2}(?:笑话|段子)|圈黑圈白.*(?:笑话|段子|整活)|配合|复盘|战报|录像|回放|输了|赢了|阵容|出装/i.test(
     text,
   );
 }
 
 function hasFollowUpIntent(text) {
   if (text.includes("圈评")) return true;
-  return /他|她|这局|那局|刚才|上面|继续|详细|报告|复盘|展开|点评|评价|表现|发挥|分析一下|再说说|说说|输了|赢了|搭档|队友|开黑|生涯|长期|历史|圈黑|圈白|圈榜|圈周榜|圈月榜|圈年榜|黑白榜|评审|标注|网页|上周.*榜|上月.*榜|去年.*榜|笑话|整活/i.test(
+  return /他|她|这局|那局|刚才|上面|继续|详细|报告|复盘|展开|点评|评价|表现|发挥|分析一下|再说说|说说|输了|赢了|搭档|队友|开黑|生涯|长期|历史|圈黑|圈白|圈榜|圈周榜|圈月榜|圈年榜|黑白榜|评审|标注|网页|上周.*榜|上月.*榜|去年.*榜|笑话|段子|整活/i.test(
     text,
   );
 }
 
 function hasIdentityIntent(text) {
-  return /你是谁|你叫什么|你是什么|你的身份|你属于谁|你是\s*(?:bot|机器人|ai|人工智能)|介绍一下你|介绍你自己|自我介绍|你能做什么|你会什么|能干什么|有什么功能|有哪些能力|支持什么|怎么用你|使用帮助|^帮助$|^help$|who\s+are\s+you|what\s+can\s+you\s+do/i.test(
+  return /你是谁|你叫什么|你是什么|你的身份|你属于谁|你是\s*(?:bot|机器人|ai|人工智能)|介绍一下你|介绍你自己|自我介绍|你能做什么|你会什么|能干什么|有什么功能|有哪些能力|支持什么|怎么用你|使用帮助|^帮助$|^help$|开播通知|直播通知|开播提醒|直播提醒|B\s*站.*开播|圈哥.*开播.*(?:通知|提醒|推送)|(?:通知|提醒|推送).*圈哥.*(?:开播|直播)|who\s+are\s+you|what\s+can\s+you\s+do/i.test(
     text,
   );
 }

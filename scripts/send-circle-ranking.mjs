@@ -1,8 +1,8 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
+import { loadQqGroupSessions } from "./lib/qq-groups.mjs";
 
 const coreRoot = resolve(process.env.DOTA_AGENT_ROOT || "/opt/qq-dota-agent");
 const reportRoot = resolve(
@@ -11,16 +11,6 @@ const reportRoot = resolve(
 const circleWatchRoot = resolve(
   process.env.DOTA_CIRCLE_WATCH_DIR || join(coreRoot, "data/circle-watch"),
 );
-const prefsPaths = [
-  process.env.DOTA_QQBOT_DATA_DIR
-    ? join(resolve(process.env.DOTA_QQBOT_DATA_DIR), "model-prefs.json")
-    : "",
-  process.env.QQBOT_DATA_DIR
-    ? join(resolve(process.env.QQBOT_DATA_DIR), "model-prefs.json")
-    : "",
-  join(homedir(), ".dsh-qqbot", "model-prefs.json"),
-].filter(Boolean);
-
 const periodArgument = readArgument("--period") || "auto";
 if (!["auto", "week", "month", "year", "all"].includes(periodArgument)) {
   throw new Error("--period must be auto, week, month, year, or all");
@@ -53,7 +43,7 @@ if (periods.length === 0) {
   process.exit(0);
 }
 
-const groups = await loadGroups();
+const groups = await loadQqGroupSessions();
 if (groups.length === 0) {
   throw new Error("no QQ group session mapping found");
 }
@@ -169,25 +159,6 @@ for (const group of groups) {
 }
 
 console.log(JSON.stringify({ level: "info", message: "circle reports", meta: results }));
-
-async function loadGroups() {
-  for (const path of prefsPaths) {
-    try {
-      const prefs = JSON.parse(await readFile(path, "utf8"));
-      return Object.entries(prefs?.sessionIds || {})
-        .map(([sessionKey, sessionId]) => {
-          const match = sessionKey.match(/^qqbot:[^:]+:group:(.+)$/);
-          return match && typeof sessionId === "string"
-            ? { groupOpenid: match[1], sessionId }
-            : undefined;
-        })
-        .filter(Boolean);
-    } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
-    }
-  }
-  return [];
-}
 
 function readArgument(name) {
   const index = process.argv.indexOf(name);

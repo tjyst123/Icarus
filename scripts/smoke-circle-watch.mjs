@@ -109,16 +109,33 @@ const classifier = createServer((request, response) => {
                     ? {
                         candidates: [
                           {
-                            id: 1,
+                            domain: "买活",
+                            filter: "Irony",
+                            hinge: "开大买活",
                             joke: "圈哥一开大就买活，队友问他为什么不等人齐。圈哥：“我在给对面制造人数优势。”",
                           },
                           {
-                            id: 2,
+                            domain: "补刀",
+                            filter: "Character",
+                            hinge: "补刀攒解释",
                             joke: "圈哥补刀不如辅助，队友问他在攒什么。圈哥：“攒一个解释。”",
                           },
                         ],
                       }
-                    : "圈哥一开大就买活，队友问他为什么不等人齐。圈哥：“我在给对面制造人数优势。”"
+                    : userPrompt.includes("买活") &&
+                        userPrompt.includes("Recent jokes to avoid:")
+                      ? {
+                          domain: "补刀",
+                          filter: "Character",
+                          hinge: "补刀攒解释",
+                          joke: "圈哥补刀不如辅助，队友问他在攒什么。圈哥：“攒一个解释。”",
+                        }
+                      : {
+                          domain: "买活",
+                          filter: "Irony",
+                          hinge: "开大买活",
+                          joke: "圈哥一开大就买活，队友问他为什么不等人齐。圈哥：“我在给对面制造人数优势。”",
+                        }
                   : intentRequest
                   ? { in_scope: true }
                   : {
@@ -262,7 +279,7 @@ try {
           content: [
             {
               type: "text",
-              text: "[群友 (user-chat)] 来个圈哥笑话 (@you)",
+              text: "[群友 (user-chat)] 讲个圈哥的笑话 (@you)",
             },
           ],
         },
@@ -277,6 +294,7 @@ try {
     },
   );
   assert.equal(jokeGateEntered, true);
+  assert.equal(intentClassifierCalls, 0);
   let reviewGateEntered = false;
   await preStep(
     {
@@ -356,9 +374,10 @@ try {
   assert.equal((await verifyStore.listCachedMessages()).length, 2);
   const callsBeforeReviewKeyword = circleClassifierCalls;
   await groupMessageIngress(input("review-keyword", "圈评"), next);
+  await groupMessageIngress(input("joke-keyword", "来个圈哥笑话"), next);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(circleClassifierCalls, callsBeforeReviewKeyword);
-  assert.equal((await verifyStore.listCachedMessages()).length, 3);
+  assert.equal((await verifyStore.listCachedMessages()).length, 4);
   assert.match(
     String(circleClassifierRequest?.messages?.[0]?.content),
     /总榜 Top 10/,
@@ -418,7 +437,9 @@ try {
     (await readFile(previousWeek.path)).subarray(1, 4).toString("ascii"),
     "PNG",
   );
-  const joke = await tools.get("dota_circle_joke").execute(
+  const jokeTool = tools.get("dota_circle_joke");
+  assert.equal(jokeTool.timeoutMs, 45_000);
+  const joke = await jokeTool.execute(
     { period: "week" },
     {
       agent: { session: { header: { id: "smoke-session" } } },
@@ -428,20 +449,44 @@ try {
   assert.match(joke.joke, /圈哥/);
   assert.doesNotMatch(joke.joke, /圈黑 Top|圈白 Top|\d+ 分|素材核心/);
   assert.equal(circleJokeCalls, 2);
-  const repeatedJoke = await tools.get("dota_circle_joke").execute(
+  const repeatedJoke = await jokeTool.execute(
     { period: "week" },
     {
       agent: { session: { header: { id: "smoke-session" } } },
     },
   );
   assert.equal(repeatedJoke.hasData, true);
+  assert.notEqual(repeatedJoke.joke, joke.joke);
   assert.equal(circleJokeCalls, 4);
   const generationPrompts = circleJokePrompts.filter((prompt) =>
     prompt.includes("Produce 8 genuinely different"),
   );
+  const editPrompts = circleJokePrompts.filter((prompt) =>
+    prompt.includes("Choose the single strongest candidate"),
+  );
   assert.equal(generationPrompts.length, 2);
+  assert.equal(editPrompts.length, 2);
   assert.match(generationPrompts[1], /Do not reuse the opening, anchor/);
+  assert.match(generationPrompts[1], /Recent Dota behavior domains/);
   assert.match(generationPrompts[1], /no more than 2 may use being caught/);
+  assert.match(editPrompts[0], /Material JSON/);
+  assert.match(editPrompts[1], /Last two domains to avoid/);
+  const nextYearFallback = await jokeTool.execute(
+    { _reference_now: Date.parse("2027-01-01T01:00:00.000Z") },
+    {
+      agent: { session: { header: { id: "smoke-session" } } },
+    },
+  );
+  assert.equal(nextYearFallback.hasData, true);
+  assert.equal(nextYearFallback.period, "all");
+  const jokeHistoryFile = JSON.parse(
+    await readFile(join(circleRoot, "joke-history.json"), "utf8"),
+  );
+  assert.equal(jokeHistoryFile.groups["smoke-group-stable"]?.length >= 2, true);
+  assert.equal(
+    typeof jokeHistoryFile.groups["smoke-group-stable"]?.[0]?.domain,
+    "string",
+  );
   const reviewLink = await tools
     .get("dota_circle_review_link")
     .execute(
