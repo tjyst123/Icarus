@@ -244,6 +244,9 @@ KDA：6/11/16
 分别表示“比赛结束到 Steam 发现”“Steam 发现到 OpenDota 可用”“比赛结束到 OpenDota 可用”。
 
 Steam Key 只从 `/etc/qq-dota-dsh.env` 的 `STEAM_API_KEY` 读取，不写入仓库和状态文件。
+Steam 请求的代理单独使用 `STEAM_PROXY_URL`，不会复用 `DOTA_PROXY_URL`；直连 Steam
+不稳定时，应让二者指向同一个本机 Mihomo。当前生产环境显式经过本机代理，避免 CDN
+直连抖动阻断高频发现和待补发详情处理。
 需要指定单个群时设置 `CIRCLE_MATCH_QQ_GROUP_OPENID=<group_openid>`。默认轮询间隔为
 10 秒，约 8,640 次/天，低于 Steam 每天 100,000 次的条款额度；最低允许 5 秒。1 QPS
 虽然理论上仍在日额度内，但没有实际收益，且容易触发短期限流。

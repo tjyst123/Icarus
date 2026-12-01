@@ -29,6 +29,7 @@ export type MatchArchetype =
   | "loss_normal";
 
 export type StreakTier = "none" | "mild" | "strong" | "epic";
+export type MatchRole = "core" | "support";
 
 export interface CircleMatchCommentContext {
   recentOutcomes?: readonly RecentMatchOutcome[] | undefined;
@@ -45,6 +46,7 @@ export interface MatchStreakInfo {
 export interface CircleMatchProfile {
   name: string;
   hero: string;
+  role: MatchRole;
   kda: string;
   kdaRatio: number;
   durationMinutes: number;
@@ -62,6 +64,7 @@ export interface MatchCommentLlmConfig {
   model: string;
   timeoutMs: number;
   proxyUrl: string;
+  thinking?: "enabled" | "disabled";
 }
 
 export interface GenerateCircleMatchCommentOptions {
@@ -80,14 +83,16 @@ export interface CircleMatchCommentResult {
 
 const DEFAULT_LLM_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_LLM_MODEL = "deepseek-flash";
-const DEFAULT_LLM_TIMEOUT_MS = 4_000;
+const DEFAULT_LLM_TIMEOUT_MS = 12_000;
+const DEFAULT_THINKING_MAX_TOKENS = 1_536;
+const DEFAULT_FAST_MAX_TOKENS = 80;
 const NEAR_DUPLICATE_THRESHOLD = 0.6;
 const RECENT_AVOID_LIMIT = 5;
 
 const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
 
 const BANNED_COMMENT_PATTERN =
-  /JSON|候选|短评|点评|开派对|开大会|薛定谔|公共接口|熟悉失败流程|按需回看|显得不懂事|狠狠夸|继续加油|再接再厉/u;
+  /JSON|候选|短评|点评|开派对|开大会|薛定谔|公共接口|熟悉失败流程|按需回看|显得不懂事|狠狠夸|继续加油|再接再厉|总算没当|总算没白占|勉强算个?正常人|拖油瓶|没拖后腿|赢得[^，。！？]{0,4}凑合|当突破口|送得也勤快/u;
 
 const UNSAFE_COMMENT_PATTERN =
   /家人|父母|爹妈|外貌|长相|现实生活|去死|废物|傻逼|脑残|垃圾人/u;
@@ -100,20 +105,23 @@ const LOSS_CONTRADICTION_PATTERN =
   /躺赢|赢麻了|恭喜[^，。！？]*赢|分到账|居然真赢了/u;
 
 const SYSTEM_PROMPT = [
-  "你是中文 Dota 2 QQ 群里的损友机器人，负责在圈哥每场战绩卡片末尾补一句短评。",
+  "你是中文 Dota 2 QQ 群里的整活战绩播报员，擅长用搞怪脑洞、反差幽默和适度阴阳怪气在圈哥每场战绩卡片末尾补一句短评。",
   "要求：",
-  "1. 赢局：像勉强承认圈哥这把还行、或者调侃躺赢/膀胱局/连胜，略带阴阳怪气但真心给面子。",
-  "2. 输局：表面安慰、顺手补刀，有梗像 Dota 老哥说话；尽力局骂系统/队友，送穿局调侃骗大招/护眼，0推塔调侃和平发育。",
-  "3. 连胜或连败场次越多越罕见，语气和情绪必须按 streakTier 与 intensityHint 明显逐级升级：mild 轻松调侃，strong 明显惊叹或急着劝停，epic（如 8 连胜/8 连败以上或终结超长连败）拉满震撼、封神或悲壮拉警报的情绪。",
-  "4. 严格只输出 1 句中文，15 到 36 个字，不加引号、标签、emoji、换行或解释。",
-  "5. 只能引用用户 JSON 里给出的英雄、KDA、时长、连胜连败、伤害/塔伤/排名等真实数据，严禁编造装备、分路、具体团战过程或现实信息。",
-  "6. 严禁AI翻译腔和套话（如“显得不懂事”“熟悉失败流程”“按需回看”“狠狠夸”“继续加油”），严禁人身/外貌/家人攻击。",
+  "1. 喜剧靶向优先打向“圈黑破防/装死、对面心态、V社匹配机制、玄学/代练脑洞、荒诞视角解构”，不要每局都去贬低圈哥本人。",
+  "2. 赢局（除 win_carried 外）：走浮夸造神、替圈黑找借口装死、心疼对面或荒诞赞美路线；严禁使用“总算没拖后腿”“总算没当拖油瓶”“勉强算个正常人”“赢得相当凑合”“没白占着大哥位”这类倒扣分句式。仅 win_carried 可轻松调侃躺赢和蹭分运气。",
+  "3. 输局：用搞怪和阴阳怪气帮找荒诞理由或乐观解构——尽力局骂系统/队友，阵亡多调侃骗大招/护眼/给对面送温暖，零推塔核心局调侃环保发育，速败调侃省电不加班；严禁干巴巴贴“突破口”“拖油瓶”“送得勤快”等刻薄标签。",
+  "4. 必须严格结合 roleLabel（核心位 vs 辅助位）：当 roleLabel 为“辅助位”时，严禁提及推塔伤害、人头少或输出垫底；改用助攻、高参战、治疗、插眼，或“辅助伤害打进队内前二”的反差整活。",
+  "5. 连胜或连败场次越多越罕见，语气和情绪必须按 streakTier 与 intensityHint 明显逐级升级：mild 轻松调侃，strong 明显惊叹或急着劝停，epic（如 8 连胜/8 连败以上或终结超长连败）拉满震撼、封神或悲壮拉警报的情绪。",
+  "6. 严格只输出 1 句中文，15 到 36 个字，不加引号、标签、emoji、换行或解释。只能引用用户 JSON 里给出的真实数据，严禁编造装备、分路或具体团战。",
+  "7. 严禁AI翻译腔和套话（如“显得不懂事”“熟悉失败流程”“按需回看”“狠狠夸”“继续加油”），严禁人身/外貌/家人攻击。avoidRecent 仅用于避免撞梗和撞句式，不要模仿其中的刻薄语气。",
   "风格示例：",
-  "- 这把瘟疫法师打得不像圈哥本人，建议查下是不是代练登错号了。",
-  "- 躺赢也是实力，这把建议给四个队友一人磕一个。",
-  "- 10连胜？！今天这号是TI冠军登的吧，快给圈哥磕一个！",
-  "- 已经10连跪了，真不黑了，现在只剩心疼，快去睡觉吧！",
-  "- 建筑伤害为0，圈哥这把对防御塔充满了人文关怀。",
+  "- 这把瘟疫法师打得不像圈哥本人，建议查下是不是TI冠军借号练手。",
+  "- 巫医全场拉满助攻还赢下这局，圈黑连夜翻战绩愣是没挑出毛病。",
+  "- 躺赢也是实力，这把建议圈哥给四个队友一人磕一个。",
+  "- 队内输出第一还能掉分，系统这波强行发连败指标实在太针对了。",
+  "- 死11次主要是帮队友骗完对面大招，这波战略性献祭含金量拉满。",
+  "- 10连胜？！今天这号是TI冠军登的吧，圈黑请原地立正写检讨！",
+  "- 已经10连跪了，真不黑了，现在只剩心疼，求你快去睡觉吧！",
 ].join("\n");
 
 export function computeMatchStreak(
@@ -155,6 +163,89 @@ export function computeMatchStreak(
   };
 }
 
+export function inferMatchRole(
+  details: CircleMatchDetails,
+  heroConstant?: OpenDotaHeroConstant,
+): MatchRole {
+  const heroRoles = heroConstant?.roles ?? [];
+  const isSupportHero =
+    heroRoles.includes("Support") && !heroRoles.includes("Carry");
+  const isPureCarryHero =
+    heroRoles.includes("Carry") && !heroRoles.includes("Support");
+  const lhPerMin =
+    details.lastHits !== undefined
+      ? details.lastHits / Math.max(1, details.duration / 60)
+      : undefined;
+  const wardsPlaced = (details.obsPlaced ?? 0) + (details.senPlaced ?? 0);
+
+  if (details.teamNetWorthRank !== undefined && details.teamNetWorthRank <= 2) {
+    return "core";
+  }
+  if (
+    details.goldPerMin !== undefined &&
+    details.goldPerMin >= 520 &&
+    (lhPerMin === undefined || lhPerMin >= 4.5)
+  ) {
+    return "core";
+  }
+  if (lhPerMin !== undefined && lhPerMin >= 5.0) {
+    return "core";
+  }
+
+  if (isPureCarryHero) {
+    if (
+      wardsPlaced >= 6 ||
+      (details.teamNetWorthRank !== undefined &&
+        details.teamNetWorthRank >= 4 &&
+        lhPerMin !== undefined &&
+        lhPerMin < 2.0 &&
+        details.assists >= details.kills * 2 &&
+        details.assists >= 12)
+    ) {
+      return "support";
+    }
+    return "core";
+  }
+
+  if (wardsPlaced >= 6) {
+    return "support";
+  }
+  if (
+    details.isRoaming === true &&
+    (details.teamNetWorthRank === undefined || details.teamNetWorthRank >= 4)
+  ) {
+    return "support";
+  }
+  if (
+    details.teamNetWorthRank !== undefined &&
+    details.teamNetWorthRank >= 4 &&
+    (isSupportHero ||
+      (lhPerMin !== undefined && lhPerMin < 3.0) ||
+      (details.goldPerMin !== undefined && details.goldPerMin < 400) ||
+      (details.assists >= details.kills * 2 && details.assists >= 12))
+  ) {
+    return "support";
+  }
+  if (
+    isSupportHero &&
+    (details.teamNetWorthRank === undefined || details.teamNetWorthRank >= 3) &&
+    (lhPerMin === undefined || lhPerMin < 3.5) &&
+    (details.goldPerMin === undefined || details.goldPerMin < 460)
+  ) {
+    return "support";
+  }
+  if (
+    lhPerMin !== undefined &&
+    lhPerMin < 2.2 &&
+    details.assists >= 10 &&
+    details.kills <= 6
+  ) {
+    return "support";
+  }
+
+  return "core";
+}
+
 export function extractCircleMatchProfile(
   displayName: string,
   details: CircleMatchDetails,
@@ -162,7 +253,9 @@ export function extractCircleMatchProfile(
   context: CircleMatchCommentContext = {},
 ): CircleMatchProfile {
   const name = safeText(displayName || "圈哥", 20);
+  const heroConstant = constants[String(details.heroId)];
   const hero = heroName(constants, details.heroId);
+  const role = inferMatchRole(details, heroConstant);
   const kda = `${details.kills}/${details.deaths}/${details.assists}`;
   const kdaRatio =
     (details.kills + details.assists) / Math.max(1, details.deaths);
@@ -172,21 +265,27 @@ export function extractCircleMatchProfile(
     details,
     kdaRatio,
     streak,
+    role,
   );
   const { tier: streakTier, hint: intensityHint } = resolveStreakIntensity(
     details,
     streak,
+    archetype,
+    role,
   );
   const tags = collectMatchTags(
     details,
     kdaRatio,
     durationMinutes,
     streak,
+    archetype,
+    role,
   );
 
   return {
     name,
     hero,
+    role,
     kda,
     kdaRatio: Number(kdaRatio.toFixed(2)),
     durationMinutes,
@@ -201,6 +300,8 @@ export function extractCircleMatchProfile(
 function resolveStreakIntensity(
   details: CircleMatchDetails,
   streak: MatchStreakInfo,
+  archetype: MatchArchetype,
+  role: MatchRole,
 ): { tier: StreakTier; hint: string } {
   if (details.win) {
     if (streak.brokeLossStreak >= 5) {
@@ -233,7 +334,36 @@ function resolveStreakIntensity(
         hint: "小连胜起势，轻松阴阳式夸夸",
       };
     }
-    return { tier: "none", hint: "单局常规损友式阴阳短评" };
+    switch (archetype) {
+      case "win_carry":
+        return {
+          tier: "none",
+          hint: "浮夸造神、反差吹捧、怀疑代练或玄学附体、替圈黑找借口装死，绝不贬低圈哥",
+        };
+      case "win_carried":
+        return {
+          tier: "none",
+          hint: "轻松搞怪调侃运气爆棚、队友负重前行、优雅恰分，笑着玩梗别刻薄",
+        };
+      case "win_stomp":
+        return {
+          tier: "none",
+          hint: "调侃对面光速下班、圈黑还没组织好语言就结束了、降维打击",
+        };
+      case "win_marathon":
+        return {
+          tier: "none",
+          hint: "调侃双方折磨阳寿、拼肾拼熬夜、对面心理阴影拉满",
+        };
+      default:
+        return {
+          tier: "none",
+          hint:
+            role === "support"
+              ? "搞怪夸辅助含金量、幕后黑手、圈黑挑不出刺只能干瞪眼，严禁拿塔伤或伤害挑刺"
+              : "轻松搞怪玩梗、反串夸夸或替圈黑破防找台阶，绝不说总算没拖后腿或凑合",
+        };
+    }
   }
 
   if (streak.brokeWinStreak >= 8) {
@@ -266,13 +396,48 @@ function resolveStreakIntensity(
       hint: "小连败，轻松调侃加嘴硬安慰",
     };
   }
-  return { tier: "none", hint: "单局常规损友式阴阳短评" };
+  switch (archetype) {
+    case "loss_effort":
+      return {
+        tier: "none",
+        hint: "替圈哥喊冤、把锅扣给匹配系统/队友/玄学，阴阳怪气吐槽Dota福报",
+      };
+    case "loss_feed":
+      return {
+        tier: "none",
+        hint: "用荒诞错置视角搞怪解构（如骗大招、护眼、送温暖、整节目效果），不贴突破口或拖油瓶等刻薄标签",
+      };
+    case "loss_pacifist":
+      return {
+        tier: "none",
+        hint: "用荒诞环保/人文关怀/跟防御塔签和平协议等搞怪脑洞调侃",
+      };
+    case "loss_stomp":
+      return {
+        tier: "none",
+        hint: "反向乐观阴阳：省电省时间、绝不加班、光速解脱",
+      };
+    case "loss_marathon":
+      return {
+        tier: "none",
+        hint: "调侃扣的是阳寿、双方互相折磨、建议先歇会",
+      };
+    default:
+      return {
+        tier: "none",
+        hint:
+          role === "support"
+            ? "从辅助视角轻松搞怪吐槽（工具人/擦屁股/系统针对），严禁拿塔伤或人头数蛐蛐辅助"
+            : "搞怪找荒诞外因（系统发指标/风水不对/节目效果/攒人品），带点阴阳怪气但别硬贬本人",
+      };
+  }
 }
 
 function classifyMatchArchetype(
   details: CircleMatchDetails,
   kdaRatio: number,
   streak: MatchStreakInfo,
+  role: MatchRole,
 ): MatchArchetype {
   if (details.win) {
     if (streak.brokeLossStreak >= 5) {
@@ -297,13 +462,18 @@ function classifyMatchArchetype(
     ) {
       return "win_carry";
     }
+    const supportActive =
+      role === "support" &&
+      (details.assists >= 12 || (details.killParticipation ?? 0) >= 0.55);
     if (
-      (details.deaths >= 10 && kdaRatio < 2) ||
-      kdaRatio < 1.5 ||
-      (details.teamDamageRank === 5 &&
-        details.kills <= 2 &&
-        details.assists <= 8) ||
-      (details.kills + details.assists <= 3 && details.duration >= 1200)
+      supportActive
+        ? details.deaths >= 12 && kdaRatio < 1.3
+        : (details.deaths >= 10 && kdaRatio < 2) ||
+          kdaRatio < 1.5 ||
+          (details.teamDamageRank === 5 &&
+            details.kills <= 2 &&
+            details.assists <= 8) ||
+          (details.kills + details.assists <= 3 && details.duration >= 1200)
     ) {
       return "win_carried";
     }
@@ -344,6 +514,7 @@ function classifyMatchArchetype(
     return "loss_effort";
   }
   if (
+    role === "core" &&
     details.towerDamage !== undefined &&
     details.towerDamage <= 100 &&
     ((details.goldPerMin !== undefined && details.goldPerMin >= 450) ||
@@ -365,6 +536,8 @@ function collectMatchTags(
   kdaRatio: number,
   durationMinutes: number,
   streak: MatchStreakInfo,
+  archetype: MatchArchetype,
+  role: MatchRole,
 ): string[] {
   const tags: string[] = [];
   if (streak.brokeLossStreak >= 3) {
@@ -383,21 +556,46 @@ function collectMatchTags(
   } else if (streak.lossStreak >= 3) {
     tags.push(`${streak.lossStreak}连败`);
   }
-  if (details.teamDamageRank === 1) {
-    tags.push("队内伤害第一");
-  } else if (details.teamDamageRank === 5) {
-    tags.push("队内伤害垫底");
+  if (role === "support") {
+    if (details.teamDamageRank !== undefined && details.teamDamageRank <= 2) {
+      tags.push("辅助伤害队内前二");
+    }
+    if (details.heroHealing !== undefined && details.heroHealing >= 3_000) {
+      tags.push(`治疗量${details.heroHealing}`);
+    }
+    if (details.assists >= 18) {
+      tags.push(`高助攻(${details.assists})`);
+    }
+    const wardsPlaced = (details.obsPlaced ?? 0) + (details.senPlaced ?? 0);
+    if (wardsPlaced >= 12) {
+      tags.push(`视野劳模(${wardsPlaced}眼)`);
+    }
+  } else {
+    if (details.teamDamageRank === 1) {
+      tags.push("队内伤害第一");
+    } else if (
+      details.teamDamageRank === 5 &&
+      (!details.win || archetype === "win_carried")
+    ) {
+      tags.push("队内伤害垫底");
+    }
+    if (details.win && details.towerDamage !== undefined && details.towerDamage >= 8_000) {
+      tags.push(`推塔猛(${details.towerDamage}塔伤)`);
+    } else if (!details.win) {
+      if (details.towerDamage === 0) {
+        tags.push("建筑伤害为0");
+      } else if (details.towerDamage !== undefined && details.towerDamage <= 100) {
+        tags.push(`塔伤仅${details.towerDamage}`);
+      }
+    }
   }
-  if (details.teamDeathRank === 1 && details.deaths >= 6) {
-    tags.push("队内阵亡第一");
-  }
-  if (details.deaths >= 10) {
-    tags.push(`阵亡${details.deaths}次`);
-  }
-  if (details.towerDamage === 0) {
-    tags.push("建筑伤害为0");
-  } else if (details.towerDamage !== undefined && details.towerDamage <= 100) {
-    tags.push(`塔伤仅${details.towerDamage}`);
+  if (!details.win || archetype === "win_carried") {
+    if (details.teamDeathRank === 1 && details.deaths >= 6) {
+      tags.push("队内阵亡第一");
+    }
+    if (details.deaths >= 10) {
+      tags.push(`阵亡${details.deaths}次`);
+    }
   }
   if (details.duration >= 3300) {
     tags.push(`膀胱局(${durationMinutes}分钟)`);
@@ -676,9 +874,16 @@ export function resolveMatchCommentLlmConfig(
   const apiKey = env.DEEPSEEK_API_KEY?.trim() || "";
   const rawTimeout = Number(env.CIRCLE_MATCH_COMMENT_TIMEOUT_MS);
   const timeoutMs = Number.isInteger(rawTimeout)
-    ? Math.min(15_000, Math.max(1_000, rawTimeout))
+    ? Math.min(30_000, Math.max(1_000, rawTimeout))
     : DEFAULT_LLM_TIMEOUT_MS;
   const proxyUrl = env.CIRCLE_MATCH_COMMENT_PROXY_URL?.trim() || "";
+  const thinkingToggle = env.CIRCLE_MATCH_COMMENT_THINKING?.trim().toLowerCase();
+  const thinking: "enabled" | "disabled" =
+    thinkingToggle === "0" ||
+    thinkingToggle === "false" ||
+    thinkingToggle === "disabled"
+      ? "disabled"
+      : "enabled";
 
   return {
     enabled,
@@ -687,6 +892,7 @@ export function resolveMatchCommentLlmConfig(
     model,
     timeoutMs,
     proxyUrl,
+    thinking,
   };
 }
 
@@ -723,6 +929,7 @@ export async function generateCircleMatchComment(
     ? new ProxyAgent({ uri: config.proxyUrl })
     : undefined;
   const recentAvoid = (context.recentComments ?? []).slice(0, RECENT_AVOID_LIMIT);
+  const thinking = config.thinking ?? "enabled";
 
   try {
     const response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
@@ -733,9 +940,10 @@ export async function generateCircleMatchComment(
       },
       body: JSON.stringify({
         model: config.model,
-        thinking: { type: "disabled" },
-        temperature: 0.9,
-        max_tokens: 80,
+        thinking: { type: thinking },
+        ...(thinking === "disabled"
+          ? { temperature: 0.9, max_tokens: DEFAULT_FAST_MAX_TOKENS }
+          : { max_tokens: DEFAULT_THINKING_MAX_TOKENS }),
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
           {
@@ -744,6 +952,8 @@ export async function generateCircleMatchComment(
               name: profile.name,
               result: details.win ? "胜" : "负",
               hero: profile.hero,
+              role: profile.role,
+              roleLabel: profile.role === "support" ? "辅助位" : "核心位",
               kda: profile.kda,
               kills: details.kills,
               deaths: details.deaths,
@@ -756,16 +966,23 @@ export async function generateCircleMatchComment(
               ...(details.heroDamage !== undefined
                 ? { heroDamage: details.heroDamage }
                 : {}),
-              ...(details.towerDamage !== undefined
+              ...(details.towerDamage !== undefined &&
+              (profile.role === "core" || details.towerDamage >= 2_500)
                 ? { towerDamage: details.towerDamage }
                 : {}),
-              ...(details.goldPerMin !== undefined
+              ...(details.heroHealing !== undefined &&
+              details.heroHealing >= 1_500
+                ? { heroHealing: details.heroHealing }
+                : {}),
+              ...(profile.role === "core" && details.goldPerMin !== undefined
                 ? { goldPerMin: details.goldPerMin }
                 : {}),
-              ...(details.teamDamageRank !== undefined
+              ...(details.teamDamageRank !== undefined &&
+              (profile.role === "core" || details.teamDamageRank <= 2)
                 ? { teamDamageRank: details.teamDamageRank }
                 : {}),
-              ...(details.teamDeathRank !== undefined
+              ...(details.teamDeathRank !== undefined &&
+              (!details.win || profile.archetype === "win_carried")
                 ? { teamDeathRank: details.teamDeathRank }
                 : {}),
               ...(profile.streak.winStreak >= 2

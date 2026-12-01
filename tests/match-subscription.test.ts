@@ -124,8 +124,10 @@ test("derives optional telemetry and teammate ranks when OpenDota includes full 
     ...basePlayers[0],
     hero_damage: 32000,
     tower_damage: 1200,
+    hero_healing: 4800,
     gold_per_min: 520,
     xp_per_min: 610,
+    net_worth: 21000,
     last_hits: 210,
   };
   basePlayers.push(
@@ -137,6 +139,7 @@ test("derives optional telemetry and teammate ranks when OpenDota includes full 
       deaths: 4,
       assists: 8,
       hero_damage: 25000,
+      net_worth: 26000,
     },
     {
       account_id: 2,
@@ -146,6 +149,7 @@ test("derives optional telemetry and teammate ranks when OpenDota includes full 
       deaths: 12,
       assists: 10,
       hero_damage: 18000,
+      net_worth: 14000,
     },
     {
       account_id: 3,
@@ -155,16 +159,20 @@ test("derives optional telemetry and teammate ranks when OpenDota includes full 
       deaths: 1,
       assists: 5,
       hero_damage: 99999,
+      net_worth: 35000,
     },
   );
   const details = parseCircleMatchDetails(payload, 9110493237, CIRCLE_ID);
   assert.equal(details.heroDamage, 32000);
   assert.equal(details.towerDamage, 1200);
+  assert.equal(details.heroHealing, 4800);
   assert.equal(details.goldPerMin, 520);
   assert.equal(details.xpPerMin, 610);
+  assert.equal(details.netWorth, 21000);
   assert.equal(details.lastHits, 210);
   assert.equal(details.teamDamageRank, 1);
   assert.equal(details.teamDeathRank, 2);
+  assert.equal(details.teamNetWorthRank, 2);
   assert.equal(details.teamKills, 20);
   assert.equal(details.killParticipation, 1);
 });

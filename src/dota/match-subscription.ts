@@ -13,6 +13,7 @@ import {
   computeMatchStreak,
   extractCircleMatchProfile,
   generateCircleMatchComment,
+  inferMatchRole,
   normalizeAndValidateMatchComment,
   resolveMatchCommentLlmConfig,
   type CircleMatchCommentContext,
@@ -20,6 +21,7 @@ import {
   type CircleMatchProfile,
   type MatchArchetype,
   type MatchCommentLlmConfig,
+  type MatchRole,
   type StreakTier,
 } from "./match-comment.js";
 import type {
@@ -33,6 +35,7 @@ export {
   computeMatchStreak,
   extractCircleMatchProfile,
   generateCircleMatchComment,
+  inferMatchRole,
   normalizeAndValidateMatchComment,
   resolveMatchCommentLlmConfig,
   type CircleMatchCommentContext,
@@ -40,6 +43,7 @@ export {
   type CircleMatchProfile,
   type MatchArchetype,
   type MatchCommentLlmConfig,
+  type MatchRole,
   type StreakTier,
 };
 
@@ -94,11 +98,19 @@ export interface CircleMatchDetails {
   endedAt: number;
   heroDamage?: number;
   towerDamage?: number;
+  heroHealing?: number;
   goldPerMin?: number;
   xpPerMin?: number;
+  netWorth?: number;
   lastHits?: number;
+  laneRole?: number;
+  isRoaming?: boolean;
+  obsPlaced?: number;
+  senPlaced?: number;
+  campsStacked?: number;
   teamDamageRank?: number;
   teamDeathRank?: number;
+  teamNetWorthRank?: number;
   teamKills?: number;
   killParticipation?: number;
 }
@@ -373,6 +385,25 @@ export function parseCircleMatchDetails(
     teamDeathRank = 1 + deathValues.filter((value) => value > deaths).length;
   }
 
+  let teamNetWorthRank: number | undefined;
+  if (telemetry.netWorth !== undefined) {
+    const netWorthValues = teammates
+      .map((candidate) => integer(candidate.net_worth))
+      .filter((value): value is number => value !== undefined);
+    if (netWorthValues.length >= 2) {
+      teamNetWorthRank =
+        1 + netWorthValues.filter((value) => value > telemetry.netWorth!).length;
+    }
+  } else if (telemetry.goldPerMin !== undefined) {
+    const gpmValues = teammates
+      .map((candidate) => integer(candidate.gold_per_min))
+      .filter((value): value is number => value !== undefined);
+    if (gpmValues.length >= 2) {
+      teamNetWorthRank =
+        1 + gpmValues.filter((value) => value > telemetry.goldPerMin!).length;
+    }
+  }
+
   let teamKills: number | undefined;
   let killParticipation: number | undefined;
   const killValues = teammates
@@ -403,6 +434,7 @@ export function parseCircleMatchDetails(
     ...telemetry,
     ...(teamDamageRank !== undefined ? { teamDamageRank } : {}),
     ...(teamDeathRank !== undefined ? { teamDeathRank } : {}),
+    ...(teamNetWorthRank !== undefined ? { teamNetWorthRank } : {}),
     ...(teamKills !== undefined ? { teamKills } : {}),
     ...(killParticipation !== undefined ? { killParticipation } : {}),
   };
@@ -874,27 +906,56 @@ function parseRetryAfter(value: string | null): number | undefined {
 function extractOptionalTelemetry(source: {
   hero_damage?: number | null;
   tower_damage?: number | null;
+  hero_healing?: number | null;
   gold_per_min?: number | null;
   xp_per_min?: number | null;
+  net_worth?: number | null;
   last_hits?: number | null;
+  lane_role?: number | null;
+  is_roaming?: boolean | null;
+  obs_placed?: number | null;
+  sen_placed?: number | null;
+  camps_stacked?: number | null;
 }): {
   heroDamage?: number;
   towerDamage?: number;
+  heroHealing?: number;
   goldPerMin?: number;
   xpPerMin?: number;
+  netWorth?: number;
   lastHits?: number;
+  laneRole?: number;
+  isRoaming?: boolean;
+  obsPlaced?: number;
+  senPlaced?: number;
+  campsStacked?: number;
 } {
   const heroDamage = integer(source.hero_damage);
   const towerDamage = integer(source.tower_damage);
+  const heroHealing = integer(source.hero_healing);
   const goldPerMin = integer(source.gold_per_min);
   const xpPerMin = integer(source.xp_per_min);
+  const netWorth = integer(source.net_worth);
   const lastHits = integer(source.last_hits);
+  const laneRole = integer(source.lane_role);
+  const isRoaming =
+    typeof source.is_roaming === "boolean" ? source.is_roaming : undefined;
+  const obsPlaced = integer(source.obs_placed);
+  const senPlaced = integer(source.sen_placed);
+  const campsStacked = integer(source.camps_stacked);
   return {
     ...(heroDamage !== undefined ? { heroDamage } : {}),
     ...(towerDamage !== undefined ? { towerDamage } : {}),
+    ...(heroHealing !== undefined ? { heroHealing } : {}),
     ...(goldPerMin !== undefined ? { goldPerMin } : {}),
     ...(xpPerMin !== undefined ? { xpPerMin } : {}),
+    ...(netWorth !== undefined ? { netWorth } : {}),
     ...(lastHits !== undefined ? { lastHits } : {}),
+    ...(laneRole !== undefined ? { laneRole } : {}),
+    ...(isRoaming !== undefined ? { isRoaming } : {}),
+    ...(obsPlaced !== undefined ? { obsPlaced } : {}),
+    ...(senPlaced !== undefined ? { senPlaced } : {}),
+    ...(campsStacked !== undefined ? { campsStacked } : {}),
   };
 }
 

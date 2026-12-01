@@ -31,6 +31,7 @@ export interface OpenDotaRecentMatch {
   gold_per_min: number | null;
   hero_damage: number | null;
   tower_damage?: number | null;
+  hero_healing?: number | null;
   last_hits: number | null;
   denies?: number | null;
   lane_role?: number | null;
@@ -83,6 +84,7 @@ export interface OpenDotaHeroConstant {
   id: number;
   name: string;
   localized_name?: string;
+  roles?: string[];
   img?: string;
 }
 
@@ -100,10 +102,15 @@ export interface OpenDotaMatchPlayer {
   net_worth?: number | null;
   hero_damage?: number | null;
   tower_damage?: number | null;
+  hero_healing?: number | null;
   last_hits?: number | null;
   denies?: number | null;
   level?: number | null;
   lane_role?: number | null;
+  is_roaming?: boolean | null;
+  obs_placed?: number | null;
+  sen_placed?: number | null;
+  camps_stacked?: number | null;
   personaname?: string | null;
   name?: string | null;
 }
