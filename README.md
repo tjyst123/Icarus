@@ -212,9 +212,11 @@ QQ 官方群事件返回成员 OpenID，不是数字 QQ 号。
 ## 圈哥战绩通知
 
 `qq-dota-circle-matches.service` 常驻运行，默认每 10 秒调用一次 Steam Web API
-`GetMatchHistory`，账号为 `185012790`。Steam 负责快速发现新的 `match_id`；发现新局后，
-只调用一次 OpenDota 比赛详情补齐胜负、英雄、KDA、时长和模式。因此高频检测不会消耗
-OpenDota 的每日 3,000 次查询额度。
+`GetMatchHistory`，账号为 `185012790`。Steam 发现新局时同时保存 `match_id` 和
+`match_seq_num`；补详情时优先调用 Steam `GetMatchHistoryBySequenceNum` 获取胜负、英雄、
+KDA、时长和模式，并严格校验比赛 ID 与圈哥账号。由于 Steam 的 `GetMatchDetails` 自 7.36
+起持续返回 HTTP 500，OpenDota 仅作为 Steam 序列详情不可用时的降级路径，最后再尝试玩家
+`recentMatches`。这种分工仍不会在高频发现阶段消耗 OpenDota 查询额度。
 
 ```text
 【圈哥战绩】负

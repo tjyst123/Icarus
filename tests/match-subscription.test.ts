@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
   DEFAULT_MATCH_POLL_INTERVAL_MS,
   MatchDetailsUnavailableError,
+  SteamMatchHistoryClient,
   advanceMatchMonitor,
   buildCircleMatchComment,
   buildCircleMatchMessage,
@@ -16,6 +18,7 @@ import {
   groupsNeedingMatchNotice,
   parseCircleMatchDetails,
   parseCircleRecentMatch,
+  parseSteamMatchBySequenceNum,
   parseSteamMatchHistory,
   readMatchMonitorState,
   recordMatchDelivery,
@@ -35,6 +38,7 @@ function steamPayload() {
       matches: [
         {
           match_id: 9110493237,
+          match_seq_num: 7650000000,
           start_time: 1795955510,
           lobby_type: 7,
           players: [
@@ -76,12 +80,87 @@ test("parses the Steam history for the circle player", () => {
   assert.deepEqual(parseSteamMatchHistory(steamPayload(), CIRCLE_ID), [
     {
       matchId: 9110493237,
+      matchSeqNum: 7650000000,
       startTime: 1795955510,
       lobbyType: 7,
       playerSlot: 131,
       heroId: 36,
     },
   ]);
+});
+
+test("parses complete Steam sequence details and rejects a mismatched match", () => {
+  const payload = {
+    result: {
+      status: 1,
+      matches: [
+        {
+          ...openDotaPayload(),
+          match_seq_num: 7650000000,
+        },
+      ],
+    },
+  };
+  const raw = parseSteamMatchBySequenceNum(payload, 9110493237);
+  const details = parseCircleMatchDetails(raw, 9110493237, CIRCLE_ID);
+  assert.equal(details.win, false);
+  assert.deepEqual(
+    [details.kills, details.deaths, details.assists],
+    [6, 11, 16],
+  );
+  assert.throws(
+    () => parseSteamMatchBySequenceNum(payload, 9110493238),
+    MatchDetailsUnavailableError,
+  );
+});
+
+test("requests Steam match details by sequence number", async () => {
+  let requestedUrl: URL | undefined;
+  let requestedKey: string | undefined;
+  const server = createServer((request, response) => {
+    requestedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+    requestedKey = request.headers["x-webapi-key"] as string | undefined;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({
+        result: {
+          status: 1,
+          matches: [
+            {
+              ...openDotaPayload(),
+              match_seq_num: 7650000000,
+            },
+          ],
+        },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new SteamMatchHistoryClient({
+    apiKey: "test-key",
+    baseUrl: `http://127.0.0.1:${address.port}`,
+  });
+  try {
+    const payload = await client.getMatchBySequenceNum(7650000000, 9110493237);
+    assert.equal(payload.match_id, 9110493237);
+    assert.equal(
+      requestedUrl?.pathname,
+      "/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/",
+    );
+    assert.equal(
+      requestedUrl?.searchParams.get("start_at_match_seq_num"),
+      "7650000000",
+    );
+    assert.equal(requestedUrl?.searchParams.get("matches_requested"), "1");
+    assert.equal(requestedKey, "test-key");
+  } finally {
+    await client.close();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
 });
 
 test("rejects Steam errors and hidden match history", () => {
@@ -245,6 +324,52 @@ test("falls back to recentMatches when direct details are unavailable", async ()
   );
   assert.equal(result.source, "recentMatches");
   assert.equal(result.details.win, false);
+});
+
+test("prefers Steam sequence details and does not call OpenDota when complete", async () => {
+  let openDotaCalls = 0;
+  let requestedSequence: number | undefined;
+  const details = await resolveCircleMatchDetails(
+    async () => {
+      openDotaCalls += 1;
+      throw new Error("should not be called");
+    },
+    9110493237,
+    CIRCLE_ID,
+    {
+      matchSeqNum: 7650000000,
+      getSteamMatch: async (matchSeqNum) => {
+        requestedSequence = matchSeqNum;
+        return openDotaPayload();
+      },
+    },
+  );
+  assert.equal(details.source, "steamSequence");
+  assert.equal(requestedSequence, 7650000000);
+  assert.equal(openDotaCalls, 0);
+});
+
+test("falls back to OpenDota when Steam sequence details fail", async () => {
+  let openDotaCalls = 0;
+  const details = await resolveCircleMatchDetails(
+    async (path) => {
+      openDotaCalls += 1;
+      if (path.startsWith("/matches/")) {
+        return openDotaPayload();
+      }
+      throw new Error("unexpected recentMatches request");
+    },
+    9110493237,
+    CIRCLE_ID,
+    {
+      matchSeqNum: 7650000000,
+      getSteamMatch: async () => {
+        throw new Error("Steam sequence unavailable");
+      },
+    },
+  );
+  assert.equal(details.source, "match");
+  assert.equal(openDotaCalls, 1);
 });
 
 test("reports both OpenDota detail paths as pending when neither is ready", async () => {
@@ -423,6 +548,34 @@ test("queues only matches observed after baseline", () => {
     new Date("2026-11-29T16:00:10.000Z"),
   );
   assert.equal(Object.keys(state.pending).length, 1);
+});
+
+test("backfills sequence numbers for existing pending matches", () => {
+  const state = createMatchMonitorState();
+  state.initializedGroups.push("group-a");
+  state.deliveries["group-a"] = {};
+  state.observed["9110493237"] = {
+    startTime: 1795955510,
+    lobbyType: 7,
+    heroId: 36,
+    detectedAt: "2026-11-29T15:00:00.000Z",
+  };
+  state.pending["9110493237"] = {
+    matchId: 9110493237,
+    startTime: 1795955510,
+    detectedAt: "2026-11-29T15:00:00.000Z",
+    attempts: 3,
+    nextAttemptAt: "2026-11-29T15:00:30.000Z",
+  };
+
+  advanceMatchMonitor(
+    state,
+    parseSteamMatchHistory(steamPayload(), CIRCLE_ID),
+    ["group-a"],
+    new Date("2026-11-29T15:01:00.000Z"),
+  );
+  assert.equal(state.observed["9110493237"]?.matchSeqNum, 7650000000);
+  assert.equal(state.pending["9110493237"]?.matchSeqNum, 7650000000);
 });
 
 test("tracks per-group delivery and retries failures", () => {

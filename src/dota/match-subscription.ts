@@ -63,6 +63,7 @@ interface SteamPlayer {
 
 interface SteamRawMatch {
   match_id?: number;
+  match_seq_num?: number;
   start_time?: number;
   lobby_type?: number;
   players?: SteamPlayer[];
@@ -76,8 +77,17 @@ interface SteamHistoryPayload {
   };
 }
 
+interface SteamSequencePayload {
+  result?: {
+    status?: number;
+    status_detail?: string;
+    matches?: unknown[];
+  };
+}
+
 export interface SteamMatchSummary {
   matchId: number;
+  matchSeqNum?: number;
   startTime: number;
   lobbyType: number;
   playerSlot: number;
@@ -115,6 +125,14 @@ export interface CircleMatchDetails {
   killParticipation?: number;
 }
 
+export interface ResolveCircleMatchDetailsOptions {
+  matchSeqNum?: number;
+  getSteamMatch?: (
+    matchSeqNum: number,
+    expectedMatchId: number,
+  ) => Promise<unknown>;
+}
+
 export interface RecentMatchOutcome {
   matchId: number;
   win: boolean;
@@ -122,6 +140,7 @@ export interface RecentMatchOutcome {
 }
 
 export interface ObservedMatch {
+  matchSeqNum?: number;
   startTime: number;
   lobbyType: number;
   heroId: number;
@@ -130,6 +149,7 @@ export interface ObservedMatch {
 
 export interface PendingMatch {
   matchId: number;
+  matchSeqNum?: number;
   startTime: number;
   detectedAt: string;
   attempts: number;
@@ -215,6 +235,32 @@ export class SteamMatchHistoryClient {
     url.searchParams.set("matches_requested", String(limit));
     url.searchParams.set("format", "json");
 
+    const payload = await this.requestJson(
+      url,
+      "Steam match history",
+    );
+    return parseSteamMatchHistory(payload, accountId);
+  }
+
+  async getMatchBySequenceNum(
+    matchSeqNum: number,
+    expectedMatchId: number,
+  ): Promise<OpenDotaMatchResponse> {
+    const url = new URL(
+      `${this.baseUrl}/IDOTA2Match_570/GetMatchHistoryBySequenceNum/v1/`,
+    );
+    url.searchParams.set("start_at_match_seq_num", String(matchSeqNum));
+    url.searchParams.set("matches_requested", "1");
+    url.searchParams.set("format", "json");
+
+    const payload = await this.requestJson(
+      url,
+      "Steam match sequence details",
+    );
+    return parseSteamMatchBySequenceNum(payload, expectedMatchId);
+  }
+
+  private async requestJson(url: URL, label: string): Promise<unknown> {
     const response = await fetch(url, {
       headers: {
         accept: "application/json",
@@ -226,23 +272,21 @@ export class SteamMatchHistoryClient {
     const text = await response.text();
     if (!response.ok) {
       throw new SteamMatchApiError(
-        `Steam match history returned HTTP ${response.status}`,
+        `${label} returned HTTP ${response.status}`,
         response.status,
         parseRetryAfter(response.headers.get("retry-after")),
       );
     }
 
-    let payload: unknown;
     try {
-      payload = JSON.parse(text);
+      return JSON.parse(text) as unknown;
     } catch {
       throw new SteamMatchApiError(
-        "Steam match history returned invalid JSON",
+        `${label} returned invalid JSON`,
         response.status,
         undefined,
       );
     }
-    return parseSteamMatchHistory(payload, accountId);
   }
 
   async close(): Promise<void> {
@@ -284,6 +328,7 @@ export function parseSteamMatchHistory(
   const unique = new Map<number, SteamMatchSummary>();
   for (const raw of result.matches) {
     const matchId = positiveInteger(raw?.match_id);
+    const matchSeqNum = positiveInteger(raw?.match_seq_num);
     const startTime = positiveInteger(raw?.start_time);
     const lobbyType = integer(raw?.lobby_type);
     const player = (raw?.players ?? []).find(
@@ -302,6 +347,7 @@ export function parseSteamMatchHistory(
     }
     unique.set(matchId, {
       matchId,
+      ...(matchSeqNum !== undefined ? { matchSeqNum } : {}),
       startTime,
       lobbyType,
       playerSlot,
@@ -309,6 +355,51 @@ export function parseSteamMatchHistory(
     });
   }
   return [...unique.values()].sort((a, b) => b.startTime - a.startTime);
+}
+
+export function parseSteamMatchBySequenceNum(
+  payload: unknown,
+  expectedMatchId: number,
+): OpenDotaMatchResponse {
+  if (typeof payload !== "object" || payload === null) {
+    throw new SteamMatchApiError(
+      "Steam match sequence response is invalid",
+      undefined,
+      undefined,
+    );
+  }
+  const result = (payload as SteamSequencePayload).result;
+  if (!result || result.status !== 1) {
+    const detail =
+      typeof result?.status_detail === "string" && result.status_detail.trim()
+        ? result.status_detail.trim().slice(0, 200)
+        : "unknown error";
+    throw new SteamMatchApiError(
+      `Steam match sequence status ${result?.status ?? "missing"}: ${detail}`,
+      undefined,
+      undefined,
+    );
+  }
+  if (!Array.isArray(result.matches)) {
+    throw new SteamMatchApiError(
+      "Steam match sequence response is missing matches",
+      undefined,
+      undefined,
+    );
+  }
+
+  const match = result.matches.find(
+    (candidate): candidate is OpenDotaMatchResponse =>
+      typeof candidate === "object" &&
+      candidate !== null &&
+      Number((candidate as { match_id?: unknown }).match_id) === expectedMatchId,
+  );
+  if (!match) {
+    throw new MatchDetailsUnavailableError(
+      `Steam sequence response did not include match ${expectedMatchId}`,
+    );
+  }
+  return match;
 }
 
 export function parseCircleMatchDetails(
@@ -498,10 +589,27 @@ export async function resolveCircleMatchDetails(
   getJson: (path: string) => Promise<unknown>,
   matchId: number,
   accountId: number,
+  options: ResolveCircleMatchDetailsOptions = {},
 ): Promise<{
   details: CircleMatchDetails;
-  source: "match" | "recentMatches";
+  source: "steamSequence" | "match" | "recentMatches";
 }> {
+  let steamError: unknown;
+  if (options.matchSeqNum !== undefined && options.getSteamMatch) {
+    try {
+      const payload = await options.getSteamMatch(
+        options.matchSeqNum,
+        matchId,
+      );
+      return {
+        details: parseCircleMatchDetails(payload, matchId, accountId),
+        source: "steamSequence",
+      };
+    } catch (error) {
+      steamError = error;
+    }
+  }
+
   let directError: unknown;
   try {
     const payload = await getJson(`/matches/${matchId}`);
@@ -530,7 +638,10 @@ export async function resolveCircleMatchDetails(
   } catch (fallbackError) {
     throw new MatchDetailsUnavailableError(
       [
-        "OpenDota match details are unavailable",
+        "Match details are unavailable",
+        ...(steamError !== undefined
+          ? [`steam: ${errorMessage(steamError)}`]
+          : []),
         `direct: ${errorMessage(directError)}`,
         `recentMatches: ${errorMessage(fallbackError)}`,
       ].join("; "),
@@ -621,10 +732,28 @@ export function advanceMatchMonitor(
   const newMatches: SteamMatchSummary[] = [];
   for (const match of matches) {
     const key = String(match.matchId);
-    if (state.observed[key]) {
+    const observed = state.observed[key];
+    if (observed) {
+      if (
+        observed.matchSeqNum === undefined &&
+        match.matchSeqNum !== undefined
+      ) {
+        observed.matchSeqNum = match.matchSeqNum;
+      }
+      const pending = state.pending[key];
+      if (
+        pending &&
+        pending.matchSeqNum === undefined &&
+        match.matchSeqNum !== undefined
+      ) {
+        pending.matchSeqNum = match.matchSeqNum;
+      }
       continue;
     }
     state.observed[key] = {
+      ...(match.matchSeqNum !== undefined
+        ? { matchSeqNum: match.matchSeqNum }
+        : {}),
       startTime: match.startTime,
       lobbyType: match.lobbyType,
       heroId: match.heroId,
@@ -634,6 +763,9 @@ export function advanceMatchMonitor(
       newMatches.push(match);
       state.pending[key] = {
         matchId: match.matchId,
+        ...(match.matchSeqNum !== undefined
+          ? { matchSeqNum: match.matchSeqNum }
+          : {}),
         startTime: match.startTime,
         detectedAt: now.toISOString(),
         attempts: 0,

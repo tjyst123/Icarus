@@ -193,6 +193,13 @@ async function checkOnce(state) {
         (path) => openDotaHttp.getJson(path),
         pending.matchId,
         accountId,
+        {
+          ...(pending.matchSeqNum !== undefined
+            ? { matchSeqNum: pending.matchSeqNum }
+            : {}),
+          getSteamMatch: (matchSeqNum, expectedMatchId) =>
+            steam.getMatchBySequenceNum(matchSeqNum, expectedMatchId),
+        },
       );
     } catch (error) {
       const noticeGroups = groupsNeedingMatchNotice(
