@@ -16,6 +16,7 @@ import {
   duePendingMatches,
   groupsNeedingDelivery,
   groupsNeedingMatchNotice,
+  isCircleMatchPushEligible,
   parseCircleMatchDetails,
   parseCircleRecentMatch,
   parseSteamMatchBySequenceNum,
@@ -548,6 +549,91 @@ test("queues only matches observed after baseline", () => {
     new Date("2026-11-29T16:00:10.000Z"),
   );
   assert.equal(Object.keys(state.pending).length, 1);
+});
+
+test("queues only ranked and normal matchmaking games", () => {
+  const state = createMatchMonitorState();
+  const first = parseSteamMatchHistory(steamPayload(), CIRCLE_ID);
+  advanceMatchMonitor(
+    state,
+    first,
+    ["group-a"],
+    new Date("2026-11-29T15:00:00.000Z"),
+  );
+
+  const ranked = {
+    matchId: 9110590000,
+    startTime: 1795959000,
+    lobbyType: 7,
+    playerSlot: 4,
+    heroId: 8,
+  };
+  const normal = {
+    ...ranked,
+    matchId: 9110590001,
+    startTime: 1795959060,
+    lobbyType: 0,
+  };
+  const team = {
+    ...ranked,
+    matchId: 9110590002,
+    startTime: 1795959120,
+    lobbyType: 4,
+  };
+  const custom = {
+    ...ranked,
+    matchId: 9110590003,
+    startTime: 1795959180,
+    lobbyType: 6,
+  };
+
+  const newMatches = advanceMatchMonitor(
+    state,
+    [custom, team, normal, ranked, ...first],
+    ["group-a"],
+    new Date("2026-11-29T16:00:00.000Z"),
+  );
+
+  assert.deepEqual(newMatches, [normal, ranked]);
+  assert.deepEqual(Object.keys(state.pending).sort(), [
+    "9110590000",
+    "9110590001",
+  ]);
+  assert.equal(isCircleMatchPushEligible(0), true);
+  assert.equal(isCircleMatchPushEligible(7), true);
+  assert.equal(isCircleMatchPushEligible(4), false);
+  assert.equal(isCircleMatchPushEligible(6), false);
+});
+
+test("drops legacy pending matches outside ranked and normal matchmaking", () => {
+  const state = createMatchMonitorState();
+  state.initializedGroups.push("group-a");
+  state.deliveries["group-a"] = {};
+  state.observed["9110590002"] = {
+    startTime: 1795959120,
+    lobbyType: 4,
+    heroId: 8,
+    detectedAt: "2026-11-29T15:00:00.000Z",
+  };
+  state.pending["9110590002"] = {
+    matchId: 9110590002,
+    startTime: 1795959120,
+    detectedAt: "2026-11-29T15:00:00.000Z",
+    attempts: 0,
+    nextAttemptAt: "2026-11-29T15:00:00.000Z",
+  };
+
+  assert.deepEqual(
+    duePendingMatches(state, new Date("2026-11-29T16:00:00.000Z")),
+    [],
+  );
+  advanceMatchMonitor(
+    state,
+    [],
+    ["group-a"],
+    new Date("2026-11-29T16:00:00.000Z"),
+  );
+  assert.deepEqual(state.pending, {});
 });
 
 test("backfills sequence numbers for existing pending matches", () => {

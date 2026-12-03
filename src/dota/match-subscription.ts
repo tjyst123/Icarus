@@ -150,6 +150,7 @@ export interface ObservedMatch {
 export interface PendingMatch {
   matchId: number;
   matchSeqNum?: number;
+  lobbyType?: number;
   startTime: number;
   detectedAt: string;
   attempts: number;
@@ -704,6 +705,7 @@ export function advanceMatchMonitor(
   groupOpenids: string[],
   now: Date,
 ): SteamMatchSummary[] {
+  removeIneligiblePending(state);
   const groups = unique(groupOpenids);
   const initialized = new Set(state.initializedGroups);
   const hadInitializedGroups = state.initializedGroups.length > 0;
@@ -748,6 +750,9 @@ export function advanceMatchMonitor(
       ) {
         pending.matchSeqNum = match.matchSeqNum;
       }
+      if (pending && pending.lobbyType === undefined) {
+        pending.lobbyType = match.lobbyType;
+      }
       continue;
     }
     state.observed[key] = {
@@ -759,13 +764,17 @@ export function advanceMatchMonitor(
       heroId: match.heroId,
       detectedAt: now.toISOString(),
     };
-    if (hadInitializedGroups) {
+    if (
+      hadInitializedGroups &&
+      isCircleMatchPushEligible(match.lobbyType)
+    ) {
       newMatches.push(match);
       state.pending[key] = {
         matchId: match.matchId,
         ...(match.matchSeqNum !== undefined
           ? { matchSeqNum: match.matchSeqNum }
           : {}),
+        lobbyType: match.lobbyType,
         startTime: match.startTime,
         detectedAt: now.toISOString(),
         attempts: 0,
@@ -786,8 +795,21 @@ export function duePendingMatches(
   now: Date,
 ): PendingMatch[] {
   return Object.values(state.pending)
-    .filter((pending) => Date.parse(pending.nextAttemptAt) <= now.getTime())
+    .filter((pending) => {
+      const lobbyType =
+        pending.lobbyType ??
+        state.observed[String(pending.matchId)]?.lobbyType;
+      return (
+        lobbyType !== undefined &&
+        isCircleMatchPushEligible(lobbyType) &&
+        Date.parse(pending.nextAttemptAt) <= now.getTime()
+      );
+    })
     .sort((a, b) => a.startTime - b.startTime);
+}
+
+export function isCircleMatchPushEligible(lobbyType: number): boolean {
+  return lobbyType === 0 || lobbyType === 7;
 }
 
 export function groupsNeedingDelivery(
@@ -989,6 +1011,19 @@ function removeCompletedPending(state: CircleMatchMonitorState): void {
       (groupOpenid) => state.deliveries[groupOpenid]?.[key],
     );
     if (complete) {
+      delete state.pending[key];
+    }
+  }
+}
+
+function removeIneligiblePending(state: CircleMatchMonitorState): void {
+  for (const [key, pending] of Object.entries(state.pending)) {
+    const lobbyType =
+      pending.lobbyType ?? state.observed[key]?.lobbyType;
+    if (
+      lobbyType !== undefined &&
+      !isCircleMatchPushEligible(lobbyType)
+    ) {
       delete state.pending[key];
     }
   }

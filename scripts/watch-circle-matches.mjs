@@ -44,6 +44,7 @@ const {
   recordPendingFailure,
   resolveMatchPollInterval,
   writeMatchMonitorState,
+  isCircleMatchPushEligible,
   DEFAULT_MATCH_POLL_INTERVAL_MS,
 } = await import(
   pathToFileURL(join(coreRoot, "dist/src/dota/match-subscription.js")).href
@@ -124,7 +125,8 @@ async function main() {
         result.deliveries > 0 ||
         result.notices > 0 ||
         result.failures > 0 ||
-        result.baselined
+        result.baselined ||
+        result.stateChanged
       ) {
         await writeMatchMonitorState(statePath, state);
       }
@@ -170,9 +172,16 @@ async function checkOnce(state) {
   }
 
   const beforeGroups = new Set(state.initializedGroups);
+  const trackedStateBefore = JSON.stringify({
+    observed: state.observed,
+    pending: state.pending,
+  });
   const matches = await steam.getRecentMatches(accountId, 20);
   const newMatches = advanceMatchMonitor(state, matches, groupOpenids, now);
   const baselined = state.initializedGroups.length > beforeGroups.size;
+  const stateChanged =
+    trackedStateBefore !==
+    JSON.stringify({ observed: state.observed, pending: state.pending });
   let deliveries = 0;
   let notices = 0;
   let failures = 0;
@@ -361,6 +370,9 @@ async function checkOnce(state) {
   return {
     accountId,
     steamMatches: matches.length,
+    eligibleMatches: matches.filter((match) =>
+      isCircleMatchPushEligible(match.lobbyType),
+    ).length,
     groups: groupOpenids.length,
     initializedGroups: state.initializedGroups.length,
     newMatches: newMatches.length,
@@ -369,6 +381,7 @@ async function checkOnce(state) {
     notices,
     failures,
     baselined,
+    stateChanged,
     shadowMode,
   };
 }

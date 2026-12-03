@@ -444,7 +444,7 @@ test("documents automatic notifications, mention-all silence and master apologie
     "utf8",
   );
   assert.match(profile, /UID `4875349` 开播/);
-  assert.match(profile, /圈哥每完成一场公开 Dota 2 对局后/);
+  assert.match(profile, /圈哥每完成一场公开的排位或普通匹配 Dota 2 对局后/);
   assert.match(profile, /@全体成员/);
   assert.match(profile, /只回复一句简短认错/);
   assert.equal(
@@ -453,7 +453,8 @@ test("documents automatic notifications, mention-all silence and master apologie
     "group and direct prompts must both include the apology rule",
   );
   assert.equal(
-    profile.match(/圈哥每完成一场公开 Dota 2 对局后/g)?.length,
+    profile.match(/圈哥每完成一场公开的排位或普通匹配 Dota 2 对局后/g)
+      ?.length,
     2,
     "group and direct prompts must both include match notifications",
   );
